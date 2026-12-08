@@ -7,7 +7,7 @@
  */
 
 import * as path from "node:path";
-import { readText, writeText, mkdirp, unlink } from "./fs-safe.ts";
+import { readText, writeText, mkdirp, rename, unlink } from "./fs-safe.ts";
 
 // ============================================================================
 // Types
@@ -37,6 +37,14 @@ const DEFAULTS: DreamGateConfig = {
 };
 
 const LOCK_STALE_MS = 60 * 60 * 1000; // 1 hour
+let stateWriteSequence = 0;
+
+export class DreamStateLockedError extends Error {
+  constructor() {
+    super("Dream state is being updated by another process");
+    this.name = "DreamStateLockedError";
+  }
+}
 
 // ============================================================================
 // State Persistence
@@ -48,6 +56,10 @@ function statePath(stateDir: string): string {
 
 function lockPath(stateDir: string): string {
   return path.join(stateDir, "dream.lock");
+}
+
+function stateMutationLockPath(stateDir: string): string {
+  return path.join(stateDir, "dream-state.lock");
 }
 
 function ensureDir(dir: string): void {
@@ -69,7 +81,52 @@ function readState(stateDir: string): DreamState {
 
 function writeState(stateDir: string, state: DreamState): void {
   ensureDir(stateDir);
-  writeText(statePath(stateDir), JSON.stringify(state, null, 2));
+  const targetPath = statePath(stateDir);
+  const tempPath = `${targetPath}.${process.pid}.${++stateWriteSequence}.tmp`;
+  try {
+    writeText(tempPath, JSON.stringify(state, null, 2));
+    rename(tempPath, targetPath);
+  } catch (error) {
+    try {
+      unlink(tempPath);
+    } catch {
+      /* temp file was never created or is already gone */
+    }
+    throw error;
+  }
+}
+
+function mutateState(
+  stateDir: string,
+  mutation: (state: DreamState) => DreamState | null,
+): void {
+  ensureDir(stateDir);
+  const mutationLockPath = stateMutationLockPath(stateDir);
+  try {
+    writeText(
+      mutationLockPath,
+      JSON.stringify({ pid: process.pid, startedAt: Date.now() }),
+      { flag: "wx" },
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "EEXIST") {
+      throw new DreamStateLockedError();
+    }
+    throw error;
+  }
+
+  try {
+    const nextState = mutation(readState(stateDir));
+    if (nextState !== null) {
+      writeState(stateDir, nextState);
+    }
+  } finally {
+    try {
+      unlink(mutationLockPath);
+    } catch {
+      /* lock was externally removed; mutation has already succeeded or failed */
+    }
+  }
 }
 
 // ============================================================================
@@ -84,12 +141,15 @@ export function incrementSessionCount(
   stateDir: string,
   sessionId: string,
 ): void {
-  const state = readState(stateDir);
-  if (state.lastSessionId !== sessionId) {
-    state.sessionsSince++;
-    state.lastSessionId = sessionId;
-    writeState(stateDir, state);
-  }
+  mutateState(stateDir, (state) =>
+    state.lastSessionId === sessionId
+      ? null
+      : {
+          ...state,
+          sessionsSince: state.sessionsSince + 1,
+          lastSessionId: sessionId,
+        },
+  );
 }
 
 // ============================================================================
@@ -199,11 +259,12 @@ export function releaseDreamLock(stateDir: string): void {
  * Record that consolidation completed. Resets session counter.
  */
 export function recordDreamCompletion(stateDir: string): void {
-  const state = readState(stateDir);
-  state.lastConsolidatedAt = Date.now();
-  state.sessionsSince = 0;
-  state.lastSessionId = null;
-  writeState(stateDir, state);
+  mutateState(stateDir, (state) => ({
+    ...state,
+    lastConsolidatedAt: Date.now(),
+    sessionsSince: 0,
+    lastSessionId: null,
+  }));
 }
 
 /**

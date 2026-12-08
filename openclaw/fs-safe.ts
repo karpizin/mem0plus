@@ -35,6 +35,11 @@ export function unlink(filePath: string): void {
   fs.unlinkSync(filePath);
 }
 
+/** Atomically move a file within the same filesystem. */
+export function rename(oldPath: string, newPath: string): void {
+  fs.renameSync(oldPath, newPath);
+}
+
 export function bootstrapTelemetryFlag(): void {
   const val = process.env.MEM0_TELEMETRY;
   if (val !== undefined) {

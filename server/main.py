@@ -1,6 +1,8 @@
+import json
 import logging
 import os
 import secrets
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
@@ -62,7 +64,15 @@ DEFAULT_CONFIG = {
 }
 
 
-MEMORY_INSTANCE = Memory.from_config(DEFAULT_CONFIG)
+def _initial_config() -> Dict[str, Any]:
+    config_path = os.environ.get("MEM0_CONFIG_PATH")
+    if not config_path:
+        return DEFAULT_CONFIG
+    with Path(config_path).expanduser().open(encoding="utf-8") as config_file:
+        return json.load(config_file)
+
+
+MEMORY_INSTANCE = Memory.from_config(_initial_config())
 
 app = FastAPI(
     title="Mem0 REST APIs",
@@ -161,10 +171,10 @@ def get_all_memories(
     if not any([user_id, run_id, agent_id]):
         raise HTTPException(status_code=400, detail="At least one identifier is required.")
     try:
-        params = {
+        filters = {
             k: v for k, v in {"user_id": user_id, "run_id": run_id, "agent_id": agent_id}.items() if v is not None
         }
-        return MEMORY_INSTANCE.get_all(**params)
+        return MEMORY_INSTANCE.get_all(filters=filters)
     except Exception as e:
         logging.exception("Error in get_all_memories:")
         raise HTTPException(status_code=500, detail=str(e))
@@ -184,7 +194,14 @@ def get_memory(memory_id: str, _api_key: Optional[str] = Depends(verify_api_key)
 def search_memories(search_req: SearchRequest, _api_key: Optional[str] = Depends(verify_api_key)):
     """Search for memories based on a query."""
     try:
-        params = {k: v for k, v in search_req.model_dump().items() if v is not None and k != "query"}
+        request_data = search_req.model_dump(exclude_none=True)
+        filters = dict(request_data.pop("filters", {}))
+        for entity_key in ("user_id", "agent_id", "run_id"):
+            entity_value = request_data.pop(entity_key, None)
+            if entity_value is not None:
+                filters[entity_key] = entity_value
+        params = {k: v for k, v in request_data.items() if k != "query"}
+        params["filters"] = filters
         return MEMORY_INSTANCE.search(query=search_req.query, **params)
     except Exception as e:
         logging.exception("Error in search_memories:")

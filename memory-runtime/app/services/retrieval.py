@@ -42,6 +42,23 @@ STOPWORDS = {
     "to",
     "of",
     "what",
+    "when",
+    "where",
+    "who",
+    "why",
+    "how",
+    "which",
+    "did",
+    "does",
+    "do",
+    "is",
+    "was",
+    "were",
+    "has",
+    "have",
+    "had",
+    "would",
+    "could",
     "already",
     "about",
     "any",
@@ -527,11 +544,30 @@ class RetrievalService:
 
     @staticmethod
     def _normalize_tokens(text: str) -> set[str]:
-        return {
-            token
-            for token in (match.group(0).lower() for match in TOKEN_RE.finditer(text))
-            if token not in STOPWORDS and len(token) > 1
-        }
+        normalized: set[str] = set()
+        for token in (match.group(0).lower() for match in TOKEN_RE.finditer(text)):
+            if token in STOPWORDS or len(token) <= 1:
+                continue
+            normalized.add(token)
+            stem = RetrievalService._light_stem(token)
+            if stem != token:
+                normalized.add(stem)
+        return normalized
+
+    @staticmethod
+    def _light_stem(token: str) -> str:
+        if len(token) > 5 and token.endswith("ing"):
+            stem = token[:-3]
+            if len(stem) > 3 and stem[-1] == stem[-2]:
+                stem = stem[:-1]
+            return stem
+        if len(token) > 4 and token.endswith("ied"):
+            return f"{token[:-3]}y"
+        if len(token) > 4 and token.endswith("ies"):
+            return f"{token[:-3]}y"
+        if len(token) > 4 and token.endswith("ed"):
+            return token[:-2]
+        return token
 
     @classmethod
     def _token_overlap(cls, query_tokens: set[str], text_tokens: frozenset[str]) -> float:
@@ -595,6 +631,8 @@ class RetrievalService:
         topical_penalty = 0.0
         if overlap == 0.0 and candidate.space_type == "session-space":
             topical_penalty -= 0.5
+        if candidate.search_tokens & SCRATCH_TOKENS:
+            topical_penalty -= 5.0
 
         procedural_boost = 0.0
         if query_tokens & PROCEDURAL_INTENT_TOKENS:
@@ -686,17 +724,32 @@ class RetrievalService:
         namespace_id: str,
         agent_id: str | None,
     ) -> list[RetrievalCandidate]:
+        results = self.external_memory_results(
+            query=query,
+            namespace_id=namespace_id,
+            agent_id=agent_id,
+            limit=25,
+        )
+        return [self._candidate_from_external_result(result) for result in results]
+
+    def external_memory_results(
+        self,
+        *,
+        query: str,
+        namespace_id: str,
+        agent_id: str | None,
+        limit: int,
+    ) -> list[ExternalMemoryResult]:
         try:
             increment_metric("mem0_search_requests_total")
-            results = self.mem0_bridge.search(
+            return self.mem0_bridge.search(
                 query=query,
                 namespace_id=namespace_id,
                 agent_id=agent_id,
-                limit=5,
+                limit=limit,
             )
         except Exception:  # noqa: BLE001
             return []
-        return [self._candidate_from_external_result(result) for result in results]
 
     @staticmethod
     def _candidate_from_external_result(result: ExternalMemoryResult) -> RetrievalCandidate:
@@ -712,7 +765,7 @@ class RetrievalService:
             importance_hint="medium",
             created_at=datetime.now(timezone.utc),
             session_id=None,
-            usefulness_score=0.0,
+            usefulness_score=result.score or 0.0,
             is_sensitive=False,
             sensitivity_reason=None,
             search_tokens=search_tokens,

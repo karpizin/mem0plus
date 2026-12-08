@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.models.memory_unit import MemoryUnit
 from app.models.memory_space import MemorySpace
+from app.models.namespace import Namespace
 
 
 class MemoryUnitRepository:
@@ -100,15 +101,20 @@ class MemoryUnitRepository:
             .where(MemoryUnit.status == "active")
             .order_by(MemoryUnit.updated_at.desc())
         )
-        if agent_id is not None:
+        if agent_id is None and self._namespace_is_shared(namespace_id):
+            stmt = stmt.where(MemorySpace.space_type == "shared-space")
+        elif agent_id is not None:
             stmt = stmt.where(
                 (MemoryUnit.agent_id == agent_id)
-                | (MemoryUnit.agent_id.is_(None))
                 | (MemorySpace.space_type == "shared-space")
             )
         if space_types:
             stmt = stmt.where(MemorySpace.space_type.in_(space_types))
         return list(self.session.execute(stmt).all())
+
+    def _namespace_is_shared(self, namespace_id: str) -> bool:
+        mode = self.session.scalar(select(Namespace.mode).where(Namespace.id == namespace_id))
+        return mode == "shared"
 
     def get_with_space(self, memory_unit_id: str) -> tuple[MemoryUnit, str] | None:
         stmt: Select[tuple[MemoryUnit, str]] = (

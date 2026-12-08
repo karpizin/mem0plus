@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import Select, func, select
+from sqlalchemy import Select, func, select, update
 from sqlalchemy.orm import Session
 
 from app.models.job import Job
@@ -31,6 +31,116 @@ class JobRepository:
         )
         return list(self.session.execute(stmt).scalars().all())
 
+    def list_pending_ids(self, *, now: datetime | None = None) -> list[str]:
+        effective_now = now or _utcnow()
+        stmt = (
+            select(Job.id)
+            .where(Job.status == "pending")
+            .where(Job.available_at <= effective_now)
+            .order_by(Job.available_at.asc(), Job.id.asc())
+        )
+        return list(self.session.execute(stmt).scalars().all())
+
+    def claim_pending(
+        self,
+        job_id: str,
+        *,
+        lease_owner: str,
+        lease_seconds: float,
+        now: datetime | None = None,
+    ) -> Job | None:
+        claimed_at = now or _utcnow()
+        lease_expires_at = claimed_at + timedelta(seconds=max(lease_seconds, 1.0))
+        result = self.session.execute(
+            update(Job)
+            .where(Job.id == job_id)
+            .where(Job.status == "pending")
+            .where(Job.available_at <= claimed_at)
+            .values(
+                status="running",
+                attempt_count=Job.attempt_count + 1,
+                started_at=claimed_at,
+                lease_owner=lease_owner,
+                lease_expires_at=lease_expires_at,
+                finished_at=None,
+                error_text=None,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if result.rowcount != 1:
+            return None
+        self.session.flush()
+        return self.session.get(Job, job_id)
+
+    def requeue_expired_leases(self, *, now: datetime | None = None) -> int:
+        effective_now = now or _utcnow()
+        result = self.session.execute(
+            update(Job)
+            .where(Job.status == "running")
+            .where(Job.lease_expires_at.is_not(None))
+            .where(Job.lease_expires_at <= effective_now)
+            .values(
+                status="pending",
+                available_at=effective_now,
+                started_at=None,
+                lease_owner=None,
+                lease_expires_at=None,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        self.session.flush()
+        return result.rowcount
+
+    def mark_completed_by_owner(
+        self,
+        job_id: str,
+        *,
+        lease_owner: str,
+        now: datetime | None = None,
+    ) -> bool:
+        finished_at = now or _utcnow()
+        result = self.session.execute(
+            update(Job)
+            .where(Job.id == job_id)
+            .where(Job.status == "running")
+            .where(Job.lease_owner == lease_owner)
+            .values(
+                status="completed",
+                finished_at=finished_at,
+                lease_owner=None,
+                lease_expires_at=None,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        self.session.flush()
+        return result.rowcount == 1
+
+    def mark_failed_by_owner(
+        self,
+        job_id: str,
+        error_text: str,
+        *,
+        lease_owner: str,
+        now: datetime | None = None,
+    ) -> bool:
+        finished_at = now or _utcnow()
+        result = self.session.execute(
+            update(Job)
+            .where(Job.id == job_id)
+            .where(Job.status == "running")
+            .where(Job.lease_owner == lease_owner)
+            .values(
+                status="failed",
+                error_text=error_text,
+                finished_at=finished_at,
+                lease_owner=None,
+                lease_expires_at=None,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        self.session.flush()
+        return result.rowcount == 1
+
     def mark_running(self, job: Job) -> None:
         job.status = "running"
         job.attempt_count += 1
@@ -40,12 +150,16 @@ class JobRepository:
     def mark_completed(self, job: Job) -> None:
         job.status = "completed"
         job.finished_at = _utcnow()
+        job.lease_owner = None
+        job.lease_expires_at = None
         self.session.flush()
 
     def mark_failed(self, job: Job, error_text: str) -> None:
         job.status = "failed"
         job.error_text = error_text
         job.finished_at = _utcnow()
+        job.lease_owner = None
+        job.lease_expires_at = None
         self.session.flush()
 
     def count_by_status(self) -> dict[str, int]:

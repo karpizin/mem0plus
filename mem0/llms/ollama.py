@@ -133,6 +133,8 @@ class OllamaLLM(LLMBase):
 
         if tools:
             params["tools"] = tools
+        if self.config.thinking is not None:
+            params["think"] = self.config.thinking
 
         response = self.client.chat(**params)
         return self._parse_response(response, tools)

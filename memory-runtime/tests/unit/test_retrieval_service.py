@@ -6,6 +6,17 @@ from pathlib import Path
 
 
 class RetrievalServiceContractTests(unittest.TestCase):
+    def test_normalize_tokens_matches_basic_inflections_and_ignores_question_words(self) -> None:
+        from app.services.retrieval import RetrievalService
+
+        query_tokens = RetrievalService._normalize_tokens("What did Caroline research?")
+        evidence_tokens = RetrievalService._normalize_tokens("Caroline is researching adoption agencies.")
+
+        self.assertNotIn("what", query_tokens)
+        self.assertNotIn("did", query_tokens)
+        self.assertIn("research", query_tokens & evidence_tokens)
+        self.assertIn("agency", evidence_tokens)
+
     def test_default_space_filters_for_isolated_agent(self) -> None:
         from app.services.retrieval import RetrievalService
 

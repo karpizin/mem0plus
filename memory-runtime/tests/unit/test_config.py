@@ -15,6 +15,7 @@ class SettingsTests(unittest.TestCase):
             "MEMORY_RUNTIME_WORKER_POLL_SECONDS",
             "MEMORY_RUNTIME_WORKER_STALE_AFTER_SECONDS",
             "MEMORY_RUNTIME_STALLED_JOB_AFTER_SECONDS",
+            "MEMORY_RUNTIME_MAX_FUTURE_CLOCK_SKEW_SECONDS",
             "MEMORY_RUNTIME_POSTGRES_DSN",
             "MEMORY_RUNTIME_REDIS_URL",
             "MEMORY_RUNTIME_SENSITIVE_MEMORY_POLICY",
@@ -39,6 +40,7 @@ class SettingsTests(unittest.TestCase):
                 worker_poll_seconds=2.0,
                 worker_stale_after_seconds=30.0,
                 stalled_job_after_seconds=60.0,
+                max_future_clock_skew_seconds=300.0,
                 postgres_dsn="sqlite+pysqlite:///./memory_runtime.db",
                 redis_url="redis://localhost:6379/0",
                 auto_create_tables=True,
@@ -60,6 +62,7 @@ class SettingsTests(unittest.TestCase):
         os.environ["MEMORY_RUNTIME_WORKER_POLL_SECONDS"] = "0.5"
         os.environ["MEMORY_RUNTIME_WORKER_STALE_AFTER_SECONDS"] = "15"
         os.environ["MEMORY_RUNTIME_STALLED_JOB_AFTER_SECONDS"] = "45"
+        os.environ["MEMORY_RUNTIME_MAX_FUTURE_CLOCK_SKEW_SECONDS"] = "90"
         os.environ["MEMORY_RUNTIME_POSTGRES_DSN"] = "postgresql://db/test"
         os.environ["MEMORY_RUNTIME_REDIS_URL"] = "redis://cache/1"
         os.environ["MEMORY_RUNTIME_SENSITIVE_MEMORY_POLICY"] = "mark"
@@ -76,6 +79,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(settings.worker_poll_seconds, 0.5)
         self.assertEqual(settings.worker_stale_after_seconds, 15.0)
         self.assertEqual(settings.stalled_job_after_seconds, 45.0)
+        self.assertEqual(settings.max_future_clock_skew_seconds, 90.0)
         self.assertEqual(settings.postgres_dsn, "postgresql://db/test")
         self.assertEqual(settings.redis_url, "redis://cache/1")
         self.assertEqual(settings.sensitive_memory_policy, "mark")

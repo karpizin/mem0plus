@@ -50,6 +50,7 @@ class MemoryEventRepository:
         *,
         namespace_id: str,
         agent_id: str | None,
+        space_id: str | None,
         dedupe_key: str,
     ) -> MemoryEvent | None:
         stmt = (
@@ -61,6 +62,10 @@ class MemoryEventRepository:
             stmt = stmt.where(MemoryEvent.agent_id.is_(None))
         else:
             stmt = stmt.where(MemoryEvent.agent_id == agent_id)
+        if space_id is None:
+            stmt = stmt.where(MemoryEvent.space_id.is_(None))
+        else:
+            stmt = stmt.where(MemoryEvent.space_id == space_id)
         return self.session.execute(stmt).scalar_one_or_none()
 
     def get_by_id(self, event_id: str) -> MemoryEvent | None:
