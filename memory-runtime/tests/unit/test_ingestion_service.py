@@ -1,12 +1,38 @@
 from __future__ import annotations
 
 import unittest
+from datetime import datetime, timedelta, timezone
 
 from app.schemas.event import EventMessage
 from app.services.ingestion import IngestionService
 
 
 class IngestionServiceTests(unittest.TestCase):
+    def test_future_timestamp_outside_tolerance_is_clamped_to_receive_time(self) -> None:
+        received_at = datetime(2031, 1, 1, 9, 0, tzinfo=timezone.utc)
+
+        effective, was_clamped = IngestionService.clamp_future_timestamp(
+            received_at + timedelta(minutes=6),
+            received_at=received_at,
+            max_future_skew_seconds=300,
+        )
+
+        self.assertEqual(effective, received_at)
+        self.assertTrue(was_clamped)
+
+    def test_future_timestamp_inside_tolerance_is_preserved(self) -> None:
+        received_at = datetime(2031, 1, 1, 9, 0, tzinfo=timezone.utc)
+        claimed_at = received_at + timedelta(minutes=5)
+
+        effective, was_clamped = IngestionService.clamp_future_timestamp(
+            claimed_at,
+            received_at=received_at,
+            max_future_skew_seconds=300,
+        )
+
+        self.assertEqual(effective, claimed_at)
+        self.assertFalse(was_clamped)
+
     def test_normalize_messages_collapses_internal_whitespace(self) -> None:
         messages = [
             EventMessage(role="user", content="  Continue   the   migration   "),

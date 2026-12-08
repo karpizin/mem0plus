@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models.audit_log import AuditLog
@@ -65,6 +67,16 @@ class AdapterService:
         self.retrieval = RetrievalService(session)
 
     def bootstrap(self, adapter_name: str, payload: AdapterBootstrapRequest) -> AdapterBootstrapResponse:
+        for attempt in range(3):
+            try:
+                return self._bootstrap_once(adapter_name, payload)
+            except IntegrityError:
+                self.session.rollback()
+                if attempt == 2:
+                    raise
+        raise RuntimeError("Bootstrap retry loop exhausted")
+
+    def _bootstrap_once(self, adapter_name: str, payload: AdapterBootstrapRequest) -> AdapterBootstrapResponse:
         namespace = self.namespaces.get_by_name(payload.namespace_name)
         if namespace is None:
             namespace = self.namespaces.create(
@@ -72,7 +84,6 @@ class AdapterService:
                 mode="isolated",
                 source_systems=[adapter_name],
             )
-            self.session.flush()
 
         if namespace.source_systems and adapter_name not in namespace.source_systems:
             raise ValueError(f"Adapter '{adapter_name}' is not enabled for namespace '{namespace.id}'")
@@ -89,11 +100,17 @@ class AdapterService:
                 source_system=adapter_name,
                 external_ref=payload.external_ref,
             )
-            for space_type, name in (
-                ("agent-core", "Agent Core"),
-                ("project-space", "Project Space"),
-                ("session-space", "Session Space"),
-            ):
+
+        for space_type, name in (
+            ("agent-core", "Agent Core"),
+            ("project-space", "Project Space"),
+            ("session-space", "Session Space"),
+        ):
+            if self.spaces.get_by_type(
+                namespace_id=namespace.id,
+                agent_id=agent.id,
+                space_type=space_type,
+            ) is None:
                 self.spaces.create(
                     namespace_id=namespace.id,
                     agent_id=agent.id,
@@ -170,6 +187,17 @@ class AdapterService:
             if payload.session_id
             else self._long_term_candidates(payload.namespace_id, payload.agent_id)
         )
+        if payload.session_id is None:
+            candidates = self._deduplicate_visible_memory_candidates(candidates)
+        if payload.session_id is None:
+            external_results = self.retrieval.external_memory_results(
+                query=payload.query,
+                namespace_id=payload.namespace_id,
+                agent_id=payload.agent_id,
+                limit=min(max(payload.limit * 10, 50), 200),
+            )
+            external_candidates = [self._external_candidate(result) for result in external_results]
+            candidates.extend(external_candidates)
 
         ranked_candidates = RetrievalService.rank_candidates(
             payload.query,
@@ -177,13 +205,15 @@ class AdapterService:
                 RetrievalCandidate(
                     episode_id=candidate.id,
                     space_type=candidate.space_type,
-                    event_type="external_memory" if candidate.resource_kind == "memory_unit" else "conversation_turn",
+                    event_type="external_memory"
+                    if candidate.resource_kind in {"memory_unit", "external_memory"}
+                    else "conversation_turn",
                     summary=candidate.summary,
                     raw_text=candidate.memory,
                     importance_hint="medium",
                     created_at=candidate.created_at,
                     session_id=payload.session_id if payload.session_id and candidate.resource_kind == "episode" else None,
-                    usefulness_score=0.0,
+                    usefulness_score=candidate.score or 0.0,
                     is_sensitive=candidate.is_sensitive,
                     sensitivity_reason=candidate.sensitivity_reason,
                 )
@@ -201,11 +231,30 @@ class AdapterService:
                 for ranked in ranked_candidates
             ]
         }
-        ranked = sorted(
+        score_sorted = sorted(
             candidates,
             key=lambda candidate: score_by_id.get(candidate.id, 0.0),
             reverse=True,
-        )[: payload.limit]
+        )
+        if payload.session_id is None and any(
+            candidate.resource_kind == "external_memory" for candidate in score_sorted
+        ):
+            local_quota = max(1, payload.limit // 2)
+            local = [
+                candidate for candidate in score_sorted if candidate.resource_kind != "external_memory"
+            ][:local_quota]
+            external = [
+                candidate for candidate in score_sorted if candidate.resource_kind == "external_memory"
+            ][: payload.limit - len(local)]
+            selected_ids = {candidate.id for candidate in local + external}
+            backfill = [candidate for candidate in score_sorted if candidate.id not in selected_ids]
+            ranked = sorted(
+                (local + external + backfill[: payload.limit - len(local) - len(external)]),
+                key=lambda candidate: score_by_id.get(candidate.id, 0.0),
+                reverse=True,
+            )
+        else:
+            ranked = score_sorted[: payload.limit]
 
         return AdapterMemorySearchResponse(
             adapter=adapter_name,
@@ -297,6 +346,10 @@ class AdapterService:
         self.session.query(MemoryEvent).filter(*event_filters).delete(synchronize_session=False)
 
         self.session.commit()
+        self.retrieval.mem0_bridge.delete_all(
+            namespace_id=namespace_id,
+            agent_id=agent_id,
+        )
 
     def get_memory(
         self,
@@ -338,9 +391,15 @@ class AdapterService:
             namespace_id=namespace_id,
             agent_id=agent_id,
         )
-        memory_row = self.memory_units.get_by_id(memory_id)
-        if memory_row is not None and memory_row.namespace_id == namespace_id:
-            if agent_id is not None and memory_row.agent_id not in {None, agent_id}:
+        memory_with_space = self.memory_units.get_with_space(memory_id)
+        if memory_with_space is not None:
+            memory_row, space_type = memory_with_space
+            if memory_row.namespace_id != namespace_id or not self._resource_is_visible(
+                namespace_id=namespace_id,
+                requesting_agent_id=agent_id,
+                owning_agent_id=memory_row.agent_id,
+                space_type=space_type,
+            ):
                 raise LookupError(f"Memory '{memory_id}' not found in namespace")
             self._delete_jobs_for_resources(memory_ids={memory_row.id}, episode_ids=set())
             self.session.query(MemoryUnit).filter(
@@ -352,11 +411,19 @@ class AdapterService:
 
         episode = self.episodes.get_by_id(memory_id)
         if episode is not None and episode.namespace_id == namespace_id:
-            if agent_id is not None and episode.agent_id not in {None, agent_id}:
+            space = self.spaces.get_by_id(episode.space_id) if episode.space_id else None
+            space_type = space.space_type if space is not None else "session-space"
+            if not self._resource_is_visible(
+                namespace_id=namespace_id,
+                requesting_agent_id=agent_id,
+                owning_agent_id=episode.agent_id,
+                space_type=space_type,
+            ):
                 raise LookupError(f"Memory '{memory_id}' not found in namespace")
             derived_memories = self.session.query(MemoryUnit).filter(
                 MemoryUnit.created_from_episode_id == episode.id
             ).all()
+            source_event_ids = {episode.start_event_id, episode.end_event_id}
             derived_ids = {memory.id for memory in derived_memories}
             self._delete_jobs_for_resources(memory_ids=derived_ids, episode_ids={episode.id})
             if derived_ids:
@@ -370,6 +437,9 @@ class AdapterService:
                     synchronize_session=False
                 )
             self.episodes.delete(episode)
+            self.session.query(MemoryEvent).filter(
+                MemoryEvent.id.in_(source_event_ids)
+            ).delete(synchronize_session=False)
             self.session.commit()
             return
         raise LookupError(f"Memory '{memory_id}' not found")
@@ -392,7 +462,12 @@ class AdapterService:
         memory_row = self.memory_units.get_with_space(memory_id)
         if memory_row is not None:
             memory, space_type = memory_row
-            if memory.namespace_id != namespace_id or (agent_id is not None and memory.agent_id not in {None, agent_id}):
+            if memory.namespace_id != namespace_id or not self._resource_is_visible(
+                namespace_id=namespace_id,
+                requesting_agent_id=agent_id,
+                owning_agent_id=memory.agent_id,
+                space_type=space_type,
+            ):
                 raise LookupError(f"Memory '{memory_id}' not found")
             if memory.status != "active":
                 raise LookupError(f"Memory '{memory_id}' not found")
@@ -468,10 +543,15 @@ class AdapterService:
 
         episode = self.episodes.get_by_id(memory_id)
         if episode is not None and episode.namespace_id == namespace_id:
-            if agent_id is not None and episode.agent_id not in {None, agent_id}:
-                raise LookupError(f"Memory '{memory_id}' not found")
             space = self.spaces.get_by_id(episode.space_id) if episode.space_id else None
             space_type = space.space_type if space is not None else "session-space"
+            if not self._resource_is_visible(
+                namespace_id=namespace_id,
+                requesting_agent_id=agent_id,
+                owning_agent_id=episode.agent_id,
+                space_type=space_type,
+            ):
+                raise LookupError(f"Memory '{memory_id}' not found")
             if payload.mark_incorrect:
                 candidate = self._episode_candidate(episode=episode, space_type=space_type)
                 self.audit_logs.create(
@@ -602,6 +682,50 @@ class AdapterService:
             for memory, space_type in memory_rows
         ]
 
+    @staticmethod
+    def _deduplicate_visible_memory_candidates(
+        candidates: list[_AdapterMemoryCandidate],
+    ) -> list[_AdapterMemoryCandidate]:
+        space_priority = {
+            "agent-core": 3,
+            "project-space": 2,
+            "shared-space": 1,
+        }
+        deduplicated: list[_AdapterMemoryCandidate] = []
+        index_by_merge_key: dict[str, int] = {}
+
+        for candidate in candidates:
+            if candidate.resource_kind != "memory_unit":
+                deduplicated.append(candidate)
+                continue
+
+            merge_key = ConsolidationService.normalize_merge_key(candidate.memory)
+            existing_index = index_by_merge_key.get(merge_key)
+            if existing_index is None:
+                index_by_merge_key[merge_key] = len(deduplicated)
+                deduplicated.append(candidate)
+                continue
+
+            existing = deduplicated[existing_index]
+            if space_priority.get(candidate.space_type, 0) > space_priority.get(existing.space_type, 0):
+                deduplicated[existing_index] = candidate
+
+        return deduplicated
+
+    @staticmethod
+    def _external_candidate(result) -> _AdapterMemoryCandidate:
+        return _AdapterMemoryCandidate(
+            id=f"mem0:{result.external_id}",
+            resource_kind="external_memory",
+            space_type=result.space_type,
+            memory=result.content,
+            summary=f"external_memory: {result.content}",
+            score=result.score,
+            created_at=datetime.now(timezone.utc),
+            updated_at=None,
+            metadata={**result.metadata, "external_provider": "mem0"},
+        )
+
     def _get_candidate(
         self,
         namespace_id: str,
@@ -614,18 +738,48 @@ class AdapterService:
             if (
                 memory.namespace_id == namespace_id
                 and memory.status == "active"
-                and (agent_id is None or memory.agent_id in {None, agent_id})
+                and self._resource_is_visible(
+                    namespace_id=namespace_id,
+                    requesting_agent_id=agent_id,
+                    owning_agent_id=memory.agent_id,
+                    space_type=space_type,
+                )
             ):
                 return self._memory_unit_candidate(memory, space_type=space_type)
 
         episode = self.episodes.get_by_id(memory_id)
         if episode is None or episode.namespace_id != namespace_id:
             return None
-        if agent_id is not None and episode.agent_id not in {None, agent_id}:
-            return None
         space = self.spaces.get_by_id(episode.space_id) if episode.space_id else None
         space_type = space.space_type if space is not None else "session-space"
+        if not self._resource_is_visible(
+            namespace_id=namespace_id,
+            requesting_agent_id=agent_id,
+            owning_agent_id=episode.agent_id,
+            space_type=space_type,
+        ):
+            return None
         return self._episode_candidate(episode=episode, space_type=space_type)
+
+    def _resource_is_visible(
+        self,
+        *,
+        namespace_id: str,
+        requesting_agent_id: str | None,
+        owning_agent_id: str | None,
+        space_type: str,
+    ) -> bool:
+        if space_type == "shared-space":
+            return True
+
+        namespace = self.namespaces.get_by_id(namespace_id)
+        if namespace is None:
+            return False
+        if namespace.mode == "shared":
+            return requesting_agent_id is not None and owning_agent_id == requesting_agent_id
+        if requesting_agent_id is None:
+            return True
+        return owning_agent_id in {None, requesting_agent_id}
 
     def _memory_unit_candidate(self, memory, *, space_type: str) -> _AdapterMemoryCandidate:
         return _AdapterMemoryCandidate(
@@ -690,6 +844,8 @@ class AdapterService:
     def _source_metadata_for_event_id(self, event_id: str) -> dict[str, str]:
         metadata = {"source_event_id": event_id}
         event = self.events.get_by_id(event_id)
+        if event is not None and event.event_ts is not None:
+            metadata["source_timestamp"] = event.event_ts.isoformat()
         event_metadata = (event.payload_json or {}).get("metadata", {}) if event is not None else {}
         source_message_id = event_metadata.get("source_message_id") if isinstance(event_metadata, dict) else None
         if source_message_id:

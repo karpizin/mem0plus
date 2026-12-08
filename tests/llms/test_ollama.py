@@ -34,6 +34,17 @@ def test_generate_response_without_tools(mock_ollama_client):
     assert response == "I'm doing well, thank you for asking!"
 
 
+def test_generate_response_can_disable_model_thinking(mock_ollama_client):
+    config = OllamaConfig(model="qwen3:1.7b", temperature=0, max_tokens=100, thinking=False)
+    llm = OllamaLLM(config)
+    messages = [{"role": "user", "content": "Extract durable facts."}]
+    mock_ollama_client.chat.return_value = {"message": {"content": '{"facts": []}'}}
+
+    llm.generate_response(messages)
+
+    assert mock_ollama_client.chat.call_args.kwargs["think"] is False
+
+
 def test_generate_response_with_tools_passes_tools_to_client(mock_ollama_client):
     """Tools should be forwarded to ollama client.chat()."""
     config = OllamaConfig(model="llama3.1:70b", temperature=0.1, max_tokens=100, top_p=1.0)

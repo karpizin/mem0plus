@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.models.episode import Episode
 from app.models.memory_space import MemorySpace
+from app.models.namespace import Namespace
 
 
 @dataclass(slots=True, frozen=True)
@@ -82,10 +83,11 @@ class EpisodeRepository:
             .where(MemorySpace.space_type.in_(space_types))
         )
 
-        if agent_id is not None:
+        if agent_id is None and self._namespace_is_shared(namespace_id):
+            stmt = stmt.where(MemorySpace.space_type == "shared-space")
+        elif agent_id is not None:
             stmt = stmt.where(
                 (Episode.agent_id == agent_id)
-                | (Episode.agent_id.is_(None))
                 | (MemorySpace.space_type == "shared-space")
             )
 
@@ -149,8 +151,13 @@ class EpisodeRepository:
             .where(Episode.session_id == session_id)
             .order_by(Episode.created_at.desc())
         )
-        if agent_id is not None:
-            stmt = stmt.where(Episode.agent_id == agent_id)
+        if agent_id is None and self._namespace_is_shared(namespace_id):
+            stmt = stmt.where(MemorySpace.space_type == "shared-space")
+        elif agent_id is not None:
+            stmt = stmt.where(
+                (Episode.agent_id == agent_id)
+                | (MemorySpace.space_type == "shared-space")
+            )
         return list(self.session.execute(stmt).all())
 
     def list_by_namespace(
@@ -165,9 +172,18 @@ class EpisodeRepository:
             .where(Episode.namespace_id == namespace_id)
             .order_by(Episode.created_at.desc())
         )
-        if agent_id is not None:
-            stmt = stmt.where(Episode.agent_id == agent_id)
+        if agent_id is None and self._namespace_is_shared(namespace_id):
+            stmt = stmt.where(MemorySpace.space_type == "shared-space")
+        elif agent_id is not None:
+            stmt = stmt.where(
+                (Episode.agent_id == agent_id)
+                | (MemorySpace.space_type == "shared-space")
+            )
         return list(self.session.execute(stmt).all())
+
+    def _namespace_is_shared(self, namespace_id: str) -> bool:
+        mode = self.session.scalar(select(Namespace.mode).where(Namespace.id == namespace_id))
+        return mode == "shared"
 
     def get_by_id(self, episode_id: str) -> Episode | None:
         return self.session.get(Episode, episode_id)

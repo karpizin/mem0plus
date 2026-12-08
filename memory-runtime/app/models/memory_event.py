@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String
+from sqlalchemy import JSON, DateTime, ForeignKey, Index, String, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -16,6 +16,44 @@ def _utcnow() -> datetime:
 
 class MemoryEvent(Base):
     __tablename__ = "memory_events"
+    __table_args__ = (
+        Index(
+            "uq_memory_events_namespace_agent_space_dedupe",
+            "namespace_id",
+            "agent_id",
+            "space_id",
+            "dedupe_key",
+            unique=True,
+            sqlite_where=text("agent_id IS NOT NULL AND space_id IS NOT NULL AND dedupe_key IS NOT NULL"),
+            postgresql_where=text("agent_id IS NOT NULL AND space_id IS NOT NULL AND dedupe_key IS NOT NULL"),
+        ),
+        Index(
+            "uq_memory_events_namespace_agent_dedupe_without_space",
+            "namespace_id",
+            "agent_id",
+            "dedupe_key",
+            unique=True,
+            sqlite_where=text("agent_id IS NOT NULL AND space_id IS NULL AND dedupe_key IS NOT NULL"),
+            postgresql_where=text("agent_id IS NOT NULL AND space_id IS NULL AND dedupe_key IS NOT NULL"),
+        ),
+        Index(
+            "uq_memory_events_namespace_space_dedupe_without_agent",
+            "namespace_id",
+            "space_id",
+            "dedupe_key",
+            unique=True,
+            sqlite_where=text("agent_id IS NULL AND space_id IS NOT NULL AND dedupe_key IS NOT NULL"),
+            postgresql_where=text("agent_id IS NULL AND space_id IS NOT NULL AND dedupe_key IS NOT NULL"),
+        ),
+        Index(
+            "uq_memory_events_namespace_dedupe_without_agent_space",
+            "namespace_id",
+            "dedupe_key",
+            unique=True,
+            sqlite_where=text("agent_id IS NULL AND space_id IS NULL AND dedupe_key IS NOT NULL"),
+            postgresql_where=text("agent_id IS NULL AND space_id IS NULL AND dedupe_key IS NOT NULL"),
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid4()))
     namespace_id: Mapped[str] = mapped_column(String(36), ForeignKey("namespaces.id"), index=True)

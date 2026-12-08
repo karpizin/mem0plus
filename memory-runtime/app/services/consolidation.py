@@ -138,6 +138,11 @@ OPERATIONAL_STATUS_PATTERNS = (
     "currently syncing",
     "in progress",
 )
+EXPLICIT_CORRECTION_EVENT_TYPES = {
+    "correction",
+    "fact_correction",
+    "memory_correction",
+}
 
 
 logger = logging.getLogger(__name__)
@@ -164,7 +169,10 @@ class ConsolidationService:
         event_type = self._extract_event_type(episode.summary)
         event = self.events.get_by_id(episode.start_event_id)
         event_origin = event.event_origin if event is not None else "user_input"
-        content = self.build_memory_content(episode.summary)
+        # The summary is intentionally short and is useful for display, but it is
+        # not a safe source for durable memory.  Classification, filtering and
+        # consolidation must see the full turn, including assistant-authored facts.
+        content = self.build_memory_content(episode.raw_text or episode.summary)
         merge_key = self.normalize_merge_key(content)
         log_event(
             logger,
@@ -292,6 +300,49 @@ class ConsolidationService:
             )
             return "ignored", episode.id
 
+        candidate_version = None
+        current_version = None
+        tied_conflict = False
+        current_memory = existing or contradictory
+        if current_memory is not None and event is not None:
+            candidate_version = self._event_version(event)
+            current_version = self._memory_version(current_memory)
+            tied_conflict = (
+                contradictory is not None
+                and current_version is not None
+                and candidate_version[:3] == current_version[:3]
+            )
+            if current_version is not None and not tied_conflict and candidate_version <= current_version:
+                self.audit.create(
+                    namespace_id=episode.namespace_id,
+                    agent_id=episode.agent_id,
+                    entity_type="episode",
+                    entity_id=episode.id,
+                    action="memory_candidate_discarded_stale",
+                    details_json={
+                        "space_type": space_type,
+                        "event_type": event_type,
+                        "event_origin": event_origin,
+                        "current_memory_id": current_memory.id,
+                        "candidate_version": self._serialize_version(candidate_version),
+                        "current_version": self._serialize_version(current_version),
+                        "classification": "temporal_conflict",
+                    },
+                )
+                increment_metric("consolidation_stale_event_discarded_total")
+                self.session.flush()
+                log_event(
+                    logger,
+                    "consolidation.stale_event_discarded",
+                    episode_id=episode.id,
+                    namespace_id=episode.namespace_id,
+                    agent_id=episode.agent_id,
+                    memory_unit_id=current_memory.id,
+                    candidate_version=self._serialize_version(candidate_version),
+                    current_version=self._serialize_version(current_version),
+                )
+                return "ignored", current_memory.id
+
         self.audit.create(
             namespace_id=episode.namespace_id,
             agent_id=episode.agent_id,
@@ -313,6 +364,59 @@ class ConsolidationService:
         scope = promotion.effective_scope
         sensitivity_reason = promotion.signals.get("sensitivity_reason")
         is_sensitive = bool(promotion.signals.get("sensitive"))
+        if tied_conflict:
+            assert contradictory is not None
+            assert candidate_version is not None
+            assert current_version is not None
+            contradictory.status = "conflicted"
+            contradictory.confidence_score = 0.0
+            contradictory.updated_at = datetime.now(timezone.utc)
+            memory_unit = self.memory_units.create(
+                namespace_id=episode.namespace_id,
+                agent_id=episode.agent_id,
+                primary_space_id=episode.space_id,
+                kind=kind,
+                scope=scope,
+                content=content,
+                summary=episode.summary,
+                merge_key=merge_key,
+                created_from_episode_id=episode.id,
+                importance_score=self._importance_score(episode.importance_hint),
+                confidence_score=0.0,
+                is_sensitive=is_sensitive,
+                sensitivity_reason=str(sensitivity_reason) if sensitivity_reason else None,
+            )
+            memory_unit.status = "conflicted"
+            self.audit.create(
+                namespace_id=episode.namespace_id,
+                agent_id=episode.agent_id,
+                entity_type="memory_unit",
+                entity_id=memory_unit.id,
+                action="memory_conflict_detected",
+                details_json={
+                    "episode_id": episode.id,
+                    "space_type": space_type,
+                    "conflicting_memory_ids": [contradictory.id, memory_unit.id],
+                    "candidate_version": self._serialize_version(candidate_version),
+                    "current_version": self._serialize_version(current_version),
+                    "classification": "simultaneous_conflict",
+                    "resolution": "requires_later_evidence_or_review",
+                },
+            )
+            increment_metric("consolidation_conflicts_total")
+            self.session.flush()
+            log_event(
+                logger,
+                "consolidation.conflict_detected",
+                episode_id=episode.id,
+                namespace_id=episode.namespace_id,
+                agent_id=episode.agent_id,
+                memory_unit_ids=[contradictory.id, memory_unit.id],
+                candidate_version=self._serialize_version(candidate_version),
+                current_version=self._serialize_version(current_version),
+            )
+            return "conflicted", memory_unit.id
+
         if existing is None and contradictory is None:
             memory_unit = self.memory_units.create(
                 namespace_id=episode.namespace_id,
@@ -345,7 +449,7 @@ class ConsolidationService:
                 job_type="memory_decay",
                 payload_json={"memory_unit_id": memory_unit.id, "space_type": space_type},
             )
-            self._sync_to_mem0(memory_unit, episode, space_type)
+            self._schedule_mem0_sync(memory_unit, episode, space_type)
             increment_metric("consolidation_created_total")
             self.session.flush()
             log_event(
@@ -395,7 +499,7 @@ class ConsolidationService:
                 job_type="memory_decay",
                 payload_json={"memory_unit_id": memory_unit.id, "space_type": space_type},
             )
-            self._sync_to_mem0(memory_unit, episode, space_type)
+            self._schedule_mem0_sync(memory_unit, episode, space_type)
             increment_metric("consolidation_created_total")
             self.session.flush()
             log_event(
@@ -427,13 +531,17 @@ class ConsolidationService:
             entity_type="memory_unit",
             entity_id=existing.id,
             action="memory_unit_merged",
-            details_json={"episode_id": episode.id, "space_type": space_type},
+            details_json={
+                "episode_id": episode.id,
+                "space_type": space_type,
+                "source_version": self._serialize_version(self._event_version(event)) if event is not None else None,
+            },
         )
         self.jobs.create(
             job_type="memory_decay",
             payload_json={"memory_unit_id": existing.id, "space_type": space_type},
         )
-        self._sync_to_mem0(existing, episode, space_type)
+        self._schedule_mem0_sync(existing, episode, space_type)
         increment_metric("consolidation_merged_total")
         self.session.flush()
         log_event(
@@ -917,15 +1025,127 @@ class ConsolidationService:
     def _tokens(content: str) -> list[str]:
         return [match.group(0) for match in TOKEN_RE.finditer(ConsolidationService._normalize_text(content))]
 
-    def _sync_to_mem0(self, memory_unit, episode: Episode, space_type: str) -> None:
-        increment_metric("mem0_sync_attempts_total")
-        try:
-            self.mem0_bridge.sync_memory(
-                memory_unit=memory_unit,
-                namespace_id=episode.namespace_id,
-                agent_id=episode.agent_id,
-                space_type=space_type,
-            )
-        except Exception:  # noqa: BLE001
+    def _schedule_mem0_sync(self, memory_unit, episode: Episode, space_type: str) -> None:
+        if not self.mem0_bridge.enabled:
             return
+        self.jobs.create(
+            job_type="mem0_sync",
+            payload_json={
+                "memory_unit_id": memory_unit.id,
+                "episode_id": episode.id,
+                "space_type": space_type,
+            },
+        )
+
+    def sync_to_mem0(self, memory_unit, episode: Episode, space_type: str) -> None:
+        increment_metric("mem0_sync_attempts_total")
+        event = self.events.get_by_id(episode.start_event_id)
+        event_payload = event.payload_json if event is not None and isinstance(event.payload_json, dict) else {}
+        raw_messages = event_payload.get("messages") or []
+        messages = [
+            {"role": str(message["role"]), "content": str(message["content"])}
+            for message in raw_messages
+            if isinstance(message, dict) and message.get("role") and message.get("content")
+        ]
+        source_metadata = event_payload.get("metadata")
+        metadata = dict(source_metadata) if isinstance(source_metadata, dict) else {}
+        metadata.update(
+            {
+                "source_event_id": episode.start_event_id,
+                "source_episode_id": episode.id,
+                "source_timestamp": event.event_ts.isoformat() if event is not None and event.event_ts else None,
+                "session_id": episode.session_id,
+                "event_type": self._extract_event_type(episode.summary),
+            }
+        )
+        self.mem0_bridge.sync_memory(
+            memory_unit=memory_unit,
+            namespace_id=episode.namespace_id,
+            agent_id=episode.agent_id,
+            space_type=space_type,
+            messages=messages or None,
+            metadata=metadata,
+        )
         increment_metric("mem0_sync_success_total")
+
+    def _memory_version(self, memory_unit) -> tuple[int, datetime, int, str] | None:
+        versions: list[tuple[int, datetime, int, str]] = []
+        source_episode = (
+            self.session.get(Episode, memory_unit.created_from_episode_id)
+            if memory_unit.created_from_episode_id
+            else None
+        )
+        if source_episode is not None:
+            source_event = self.events.get_by_id(source_episode.start_event_id)
+            if source_event is not None:
+                versions.append(self._event_version(source_event))
+
+        latest_merge = self.audit.latest_for_entity_action(
+            namespace_id=memory_unit.namespace_id,
+            entity_type="memory_unit",
+            entity_id=memory_unit.id,
+            action="memory_unit_merged",
+        )
+        if latest_merge is not None:
+            episode_id = (latest_merge.details_json or {}).get("episode_id")
+            merged_episode = self.session.get(Episode, episode_id) if episode_id else None
+            if merged_episode is not None:
+                merged_event = self.events.get_by_id(merged_episode.start_event_id)
+                if merged_event is not None:
+                    versions.append(self._event_version(merged_event))
+
+        latest_review = self.audit.latest_for_entity_action(
+            namespace_id=memory_unit.namespace_id,
+            entity_type="memory_unit",
+            entity_id=memory_unit.id,
+            action="memory_review_updated",
+        )
+        if latest_review is not None:
+            versions.append(
+                (
+                    1,
+                    self._as_utc(latest_review.created_at),
+                    1,
+                    latest_review.id,
+                )
+            )
+        return max(versions) if versions else None
+
+    @classmethod
+    def _event_version(cls, event) -> tuple[int, datetime, int, str]:
+        payload = event.payload_json if isinstance(event.payload_json, dict) else {}
+        metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+        is_explicit_correction = (
+            event.event_type in EXPLICIT_CORRECTION_EVENT_TYPES
+            or metadata.get("correction") is True
+            or metadata.get("is_correction") is True
+            or bool(metadata.get("supersedes_event_id"))
+        )
+        return (
+            1 if is_explicit_correction else 0,
+            cls._as_utc(event.event_ts),
+            0,
+            event.id,
+        )
+
+    @staticmethod
+    def _as_utc(value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    @staticmethod
+    def _serialize_version(version: tuple[int, datetime, int, str]) -> dict[str, str | int]:
+        priority, occurred_at, source_rank, source_id = version
+        return {
+            "priority": priority,
+            "occurred_at": occurred_at.isoformat(),
+            "source_rank": source_rank,
+            "source_id": source_id,
+        }
+
+    def delete_external_scope(self, *, namespace_id: str, agent_id: str | None) -> None:
+        self.mem0_bridge.delete_all(
+            namespace_id=namespace_id,
+            agent_id=agent_id,
+        )

@@ -11,11 +11,13 @@ vi.mock("../fs-safe.ts", () => ({
   readText: vi.fn(),
   writeText: vi.fn(),
   mkdirp: vi.fn(),
+  rename: vi.fn(),
   unlink: vi.fn(),
 }));
 
-import { readText, writeText, mkdirp, unlink } from "../fs-safe.ts";
+import { readText, writeText, mkdirp, rename, unlink } from "../fs-safe.ts";
 import {
+  DreamStateLockedError,
   incrementSessionCount,
   checkCheapGates,
   checkMemoryGate,
@@ -32,6 +34,7 @@ import {
 const mockReadText = readText as ReturnType<typeof vi.fn>;
 const mockWriteText = writeText as ReturnType<typeof vi.fn>;
 const mockMkdirp = mkdirp as ReturnType<typeof vi.fn>;
+const mockRename = rename as ReturnType<typeof vi.fn>;
 const mockUnlink = unlink as ReturnType<typeof vi.fn>;
 
 const STATE_DIR = "/tmp/test-state";
@@ -59,7 +62,7 @@ function setNoState(): void {
 
 function getWrittenState(): DreamState {
   const call = mockWriteText.mock.calls.find((c: unknown[]) =>
-    (c[0] as string).endsWith("dream-state.json"),
+    (c[0] as string).includes("dream-state.json."),
   );
   if (!call) throw new Error("No state file written");
   return JSON.parse(call[1] as string);
@@ -68,6 +71,7 @@ function getWrittenState(): DreamState {
 beforeEach(() => {
   vi.resetAllMocks();
   mockMkdirp.mockReturnValue(undefined);
+  mockRename.mockReturnValue(undefined);
   mockUnlink.mockReturnValue(undefined);
 });
 
@@ -104,6 +108,141 @@ describe("incrementSessionCount", () => {
       (c[0] as string).endsWith("dream-state.json"),
     );
     expect(stateWrites).toHaveLength(0);
+  });
+
+  it.each(["write", "rename"] as const)(
+    "retries the same session after atomic %s failure",
+    (failurePoint) => {
+      let persisted: DreamState = {
+        lastConsolidatedAt: 0,
+        sessionsSince: 3,
+        lastSessionId: "session-old",
+      };
+      const tempFiles = new Map<string, string>();
+      let shouldFail = true;
+
+      mockReadText.mockImplementation((filePath: string) => {
+        if (filePath.endsWith("dream-state.json")) {
+          return JSON.stringify(persisted);
+        }
+        throw new Error("ENOENT");
+      });
+      mockWriteText.mockImplementation((filePath: string, content: string) => {
+        if (filePath.endsWith("dream-state.lock")) {
+          return;
+        }
+        if (failurePoint === "write" && shouldFail) {
+          shouldFail = false;
+          throw new Error("simulated temp write failure");
+        }
+        tempFiles.set(filePath, content);
+      });
+      mockRename.mockImplementation((oldPath: string, newPath: string) => {
+        if (failurePoint === "rename" && shouldFail) {
+          shouldFail = false;
+          throw new Error("simulated atomic rename failure");
+        }
+        expect(newPath.endsWith("dream-state.json")).toBe(true);
+        persisted = JSON.parse(tempFiles.get(oldPath)!) as DreamState;
+        tempFiles.delete(oldPath);
+      });
+      mockUnlink.mockImplementation((filePath: string) => {
+        tempFiles.delete(filePath);
+      });
+
+      expect(() => incrementSessionCount(STATE_DIR, "session-new")).toThrow(
+        `simulated ${failurePoint === "write" ? "temp write" : "atomic rename"} failure`,
+      );
+      expect(getDreamState(STATE_DIR)).toEqual({
+        lastConsolidatedAt: 0,
+        sessionsSince: 3,
+        lastSessionId: "session-old",
+      });
+
+      incrementSessionCount(STATE_DIR, "session-new");
+
+      expect(persisted).toEqual({
+        lastConsolidatedAt: 0,
+        sessionsSince: 4,
+        lastSessionId: "session-new",
+      });
+      expect(mockUnlink).toHaveBeenCalledWith(
+        expect.stringContaining("dream-state.json."),
+      );
+      expect(mockUnlink).toHaveBeenCalledWith(
+        expect.stringContaining("dream-state.lock"),
+      );
+    },
+  );
+
+  it("fails a competing process explicitly and preserves both updates after retry", () => {
+    let persisted: DreamState = {
+      lastConsolidatedAt: 0,
+      sessionsSince: 3,
+      lastSessionId: "session-old",
+    };
+    const tempFiles = new Map<string, string>();
+    let stateLockHeld = false;
+    let competingError: unknown;
+    let competingAttempted = false;
+
+    mockReadText.mockImplementation((filePath: string) => {
+      if (filePath.endsWith("dream-state.json")) {
+        return JSON.stringify(persisted);
+      }
+      throw new Error("ENOENT");
+    });
+    mockWriteText.mockImplementation(
+      (filePath: string, content: string, options?: { flag?: string }) => {
+        if (filePath.endsWith("dream-state.lock")) {
+          expect(options).toEqual({ flag: "wx" });
+          if (stateLockHeld) {
+            const error = new Error("EEXIST") as NodeJS.ErrnoException;
+            error.code = "EEXIST";
+            throw error;
+          }
+          stateLockHeld = true;
+          if (!competingAttempted) {
+            competingAttempted = true;
+            try {
+              incrementSessionCount(STATE_DIR, "session-b");
+            } catch (error) {
+              competingError = error;
+            }
+          }
+          return;
+        }
+        tempFiles.set(filePath, content);
+      },
+    );
+    mockRename.mockImplementation((oldPath: string) => {
+      persisted = JSON.parse(tempFiles.get(oldPath)!) as DreamState;
+      tempFiles.delete(oldPath);
+    });
+    mockUnlink.mockImplementation((filePath: string) => {
+      if (filePath.endsWith("dream-state.lock")) {
+        stateLockHeld = false;
+      } else {
+        tempFiles.delete(filePath);
+      }
+    });
+
+    incrementSessionCount(STATE_DIR, "session-a");
+
+    expect(competingError).toBeInstanceOf(DreamStateLockedError);
+    expect(persisted).toEqual({
+      lastConsolidatedAt: 0,
+      sessionsSince: 4,
+      lastSessionId: "session-a",
+    });
+
+    incrementSessionCount(STATE_DIR, "session-b");
+
+    expect(persisted).toEqual({
+      lastConsolidatedAt: 0,
+      sessionsSince: 5,
+      lastSessionId: "session-b",
+    });
   });
 });
 

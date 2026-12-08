@@ -85,6 +85,37 @@ class AdaptersApiTests(unittest.TestCase):
         self.assertEqual(payload["event"]["project_id"], "cluster-alpha")
         self.assertIsNotNone(payload["event"]["episode_id"])
 
+    def test_consolidation_keeps_full_turn_and_assistant_fact(self) -> None:
+        user_text = "Please review the launch plan. " + "background " * 30
+        assistant_fact = "The final launch code name is Cedar Lantern and delivery is 2031-04-17."
+        response = self.client.post(
+            "/v1/adapters/bunkerai/events",
+            json={
+                "namespace_id": self.namespace_id,
+                "agent_id": self.bunkerai_agent_id,
+                "session_id": "full-turn-test",
+                "event_type": "conversation_turn",
+                "space_hint": "agent-core",
+                "timestamp": "2024-04-16T12:30:00Z",
+                "messages": [
+                    {"role": "user", "content": user_text},
+                    {"role": "assistant", "content": assistant_fact},
+                ],
+                "metadata": {"source_message_id": "full-turn-message"},
+            },
+        )
+        self.assertEqual(response.status_code, 201)
+        self.assertGreaterEqual(WorkerRunner.run_pending_jobs(), 1)
+
+        listed = self.client.get(
+            f"/v1/adapters/bunkerai/memories?namespace_id={self.namespace_id}&agent_id={self.bunkerai_agent_id}"
+        )
+        self.assertEqual(listed.status_code, 200)
+        memory = next(item for item in listed.json()["results"] if item["metadata"].get("source_message_id") == "full-turn-message")
+        self.assertIn("Cedar Lantern", memory["memory"])
+        self.assertIn("2031-04-17", memory["memory"])
+        self.assertEqual(memory["metadata"]["source_timestamp"], "2024-04-16T12:30:00")
+
     def test_openclaw_bootstrap_creates_or_reuses_namespace_scope(self) -> None:
         response = self.client.post(
             "/v1/adapters/openclaw/bootstrap",

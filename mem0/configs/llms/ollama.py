@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Literal, Optional, Union
 
 from mem0.configs.llms.base import BaseLlmConfig
 
@@ -23,6 +23,7 @@ class OllamaConfig(BaseLlmConfig):
         http_client_proxies: Optional[dict] = None,
         # Ollama-specific parameters
         ollama_base_url: Optional[str] = None,
+        thinking: Optional[Union[bool, Literal["low", "medium", "high"]]] = None,
     ):
         """
         Initialize Ollama configuration.
@@ -38,6 +39,9 @@ class OllamaConfig(BaseLlmConfig):
             vision_details: Vision detail level, defaults to "auto"
             http_client_proxies: HTTP client proxy settings, defaults to None
             ollama_base_url: Ollama base URL, defaults to None
+            thinking: Controls reasoning mode for models that support it. Set to
+                False for structured extraction workloads where hidden reasoning
+                adds latency without improving the returned JSON.
         """
         # Initialize base parameters
         super().__init__(
@@ -54,3 +58,4 @@ class OllamaConfig(BaseLlmConfig):
 
         # Ollama-specific parameters
         self.ollama_base_url = ollama_base_url
+        self.thinking = thinking

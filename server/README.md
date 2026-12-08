@@ -15,3 +15,8 @@ Mem0 provides a REST API server (written using FastAPI). Users can perform all o
 ## Running the server
 
 Follow the instructions in the [docs](https://docs.mem0.ai/open-source/features/rest-api) to run the server.
+
+To start the API with a custom OSS configuration (for example Ollama plus a
+local Qdrant path), set `MEM0_CONFIG_PATH` to a JSON configuration file before
+starting Uvicorn. When it is unset, the Docker-oriented pgvector/OpenAI
+configuration remains the default.

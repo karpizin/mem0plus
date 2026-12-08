@@ -7,7 +7,7 @@ from typing import Generator
 
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, event, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -25,14 +25,23 @@ logger = logging.getLogger(__name__)
 
 def _build_engine(database_url: str) -> Engine:
     if database_url.startswith("sqlite"):
-        connect_args = {"check_same_thread": False}
+        connect_args = {"check_same_thread": False, "timeout": 30}
         if database_url.endswith(":memory:"):
             return create_engine(
                 database_url,
                 connect_args=connect_args,
                 poolclass=StaticPool,
             )
-        return create_engine(database_url, connect_args=connect_args)
+        engine = create_engine(database_url, connect_args=connect_args)
+
+        @event.listens_for(engine, "connect")
+        def configure_sqlite(connection, _connection_record) -> None:
+            cursor = connection.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA busy_timeout=30000")
+            cursor.close()
+
+        return engine
     return create_engine(database_url)
 
 

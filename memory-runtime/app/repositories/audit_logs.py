@@ -116,6 +116,25 @@ class AuditLogRepository:
             stmt = stmt.where(AuditLog.agent_id == agent_id)
         return self.session.execute(stmt).scalar_one_or_none()
 
+    def latest_for_entity_action(
+        self,
+        *,
+        namespace_id: str,
+        entity_type: str,
+        entity_id: str,
+        action: str,
+    ) -> AuditLog | None:
+        stmt = (
+            select(AuditLog)
+            .where(AuditLog.namespace_id == namespace_id)
+            .where(AuditLog.entity_type == entity_type)
+            .where(AuditLog.entity_id == entity_id)
+            .where(AuditLog.action == action)
+            .order_by(AuditLog.created_at.desc(), AuditLog.id.desc())
+            .limit(1)
+        )
+        return self.session.execute(stmt).scalar_one_or_none()
+
     def list_by_actions(self, actions: list[str]) -> list[AuditLog]:
         if not actions:
             return []

@@ -35,4 +35,22 @@ class MigrationTests(unittest.TestCase):
             )
             memory_event_columns = {column["name"] for column in inspector.get_columns("memory_events")}
             self.assertIn("event_origin", memory_event_columns)
+            memory_event_indexes = {index["name"]: index for index in inspector.get_indexes("memory_events")}
+            self.assertTrue(memory_event_indexes["uq_memory_events_namespace_agent_space_dedupe"]["unique"])
+            self.assertTrue(
+                memory_event_indexes["uq_memory_events_namespace_agent_dedupe_without_space"]["unique"]
+            )
+            self.assertTrue(
+                memory_event_indexes["uq_memory_events_namespace_space_dedupe_without_agent"]["unique"]
+            )
+            self.assertTrue(
+                memory_event_indexes["uq_memory_events_namespace_dedupe_without_agent_space"]["unique"]
+            )
+            job_columns = {column["name"] for column in inspector.get_columns("jobs")}
+            self.assertIn("lease_owner", job_columns)
+            self.assertIn("lease_expires_at", job_columns)
+            memory_unit_columns = {column["name"] for column in inspector.get_columns("memory_units")}
+            self.assertIn("revision", memory_unit_columns)
+            agent_indexes = {index["name"]: index for index in inspector.get_indexes("agents")}
+            self.assertTrue(agent_indexes["uq_agents_namespace_external_ref"]["unique"])
             self.assertIn("alembic_version", table_names)

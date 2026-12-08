@@ -14,6 +14,10 @@ _METRIC_DEFINITIONS = {
         "counter",
         "Total memory units merged by consolidation.",
     ),
+    "consolidation_conflicts_total": (
+        "counter",
+        "Total simultaneous contradictory memory versions marked as conflicted.",
+    ),
     "jobs_processed_total": (
         "counter",
         "Total jobs processed successfully by the worker.",

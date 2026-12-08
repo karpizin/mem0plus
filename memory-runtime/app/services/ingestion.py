@@ -3,10 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.logging_utils import current_request_id, fingerprint, log_event
 from app.repositories.agents import AgentRepository
 from app.repositories.episodes import EpisodeRepository
@@ -51,7 +53,13 @@ class IngestionService:
             event_type=payload.event_type,
             messages=normalized_messages,
         )
-        event_ts = payload.timestamp or _utcnow()
+        received_at = _utcnow()
+        claimed_event_ts = self.normalize_timestamp(payload.timestamp or received_at)
+        event_ts, timestamp_was_clamped = self.clamp_future_timestamp(
+            claimed_event_ts,
+            received_at=received_at,
+            max_future_skew_seconds=get_settings().max_future_clock_skew_seconds,
+        )
         project_id = payload.project_id or self._metadata_project_id(payload.metadata)
         space = self.resolve_target_space(
             namespace_mode=namespace.mode,
@@ -73,6 +81,13 @@ class IngestionService:
             event_origin=event_origin,
             normalized_payload=normalized_payload,
         )
+        if timestamp_was_clamped:
+            normalized_payload["timestamp_adjustment"] = {
+                "reason": "future_clock_skew",
+                "claimed_at": claimed_event_ts.isoformat(),
+                "effective_at": event_ts.isoformat(),
+                "max_future_skew_seconds": get_settings().max_future_clock_skew_seconds,
+            }
         log_event(
             logger,
             "ingestion.received",
@@ -93,6 +108,7 @@ class IngestionService:
         existing_event = self.events.get_by_dedupe_key(
             namespace_id=payload.namespace_id,
             agent_id=payload.agent_id,
+            space_id=space.id if space else None,
             dedupe_key=dedupe_key,
         )
         if existing_event is not None:
@@ -111,45 +127,69 @@ class IngestionService:
             )
             return self._build_event_read(existing_event, episode_id=episode.id)
 
-        event = self.events.create(
-            namespace_id=payload.namespace_id,
-            agent_id=payload.agent_id,
-            space_id=space.id if space else None,
-            session_id=payload.session_id,
-            project_id=project_id,
-            source_system=payload.source_system.strip().lower(),
-            event_type=payload.event_type.strip().lower(),
-            event_origin=event_origin,
-            payload_json=normalized_payload,
-            event_ts=event_ts,
-            dedupe_key=dedupe_key,
-        )
+        try:
+            event = self.events.create(
+                namespace_id=payload.namespace_id,
+                agent_id=payload.agent_id,
+                space_id=space.id if space else None,
+                session_id=payload.session_id,
+                project_id=project_id,
+                source_system=payload.source_system.strip().lower(),
+                event_type=payload.event_type.strip().lower(),
+                event_origin=event_origin,
+                payload_json=normalized_payload,
+                event_ts=event_ts,
+                dedupe_key=dedupe_key,
+            )
 
-        raw_text = self.build_raw_text(normalized_messages)
-        episode = self.episodes.create(
-            namespace_id=payload.namespace_id,
-            agent_id=payload.agent_id,
-            space_id=space.id if space else None,
-            session_id=payload.session_id,
-            start_event_id=event.id,
-            end_event_id=event.id,
-            summary=self.summarize_event(payload.event_type, normalized_messages),
-            raw_text=raw_text,
-            token_count=self.estimate_token_count(raw_text),
-            importance_hint=self.estimate_importance_hint(payload.event_type, normalized_messages),
-        )
-        self.jobs.create(
-            job_type="memory_consolidation",
-            payload_json={
-                "episode_id": episode.id,
-                "space_type": space.space_type if space else "session-space",
-                # Lets the worker's consolidation outcome be traced back to
-                # the request that delivered the turn.
-                "request_id": current_request_id.get(),
-            },
-        )
+            raw_text = self.build_raw_text(normalized_messages)
+            episode = self.episodes.create(
+                namespace_id=payload.namespace_id,
+                agent_id=payload.agent_id,
+                space_id=space.id if space else None,
+                session_id=payload.session_id,
+                start_event_id=event.id,
+                end_event_id=event.id,
+                summary=self.summarize_event(payload.event_type, normalized_messages),
+                raw_text=raw_text,
+                token_count=self.estimate_token_count(raw_text),
+                importance_hint=self.estimate_importance_hint(payload.event_type, normalized_messages),
+            )
+            self.jobs.create(
+                job_type="memory_consolidation",
+                payload_json={
+                    "episode_id": episode.id,
+                    "space_type": space.space_type if space else "session-space",
+                    "request_id": current_request_id.get(),
+                },
+            )
 
-        self.session.commit()
+            self.session.commit()
+        except IntegrityError:
+            self.session.rollback()
+            existing_event = self.events.get_by_dedupe_key(
+                namespace_id=payload.namespace_id,
+                agent_id=payload.agent_id,
+                space_id=space.id if space else None,
+                dedupe_key=dedupe_key,
+            )
+            if existing_event is None:
+                raise
+            episode = self.episodes.get_by_event_id(existing_event.id)
+            if episode is None:
+                raise LookupError("Concurrent deduplicated event is missing its episode")
+            log_event(
+                logger,
+                "ingestion.deduplicated_after_unique_conflict",
+                namespace_id=payload.namespace_id,
+                agent_id=payload.agent_id,
+                session_id=payload.session_id,
+                event_id=existing_event.id,
+                episode_id=episode.id,
+                dedupe_key_hash=fingerprint(dedupe_key),
+            )
+            return self._build_event_read(existing_event, episode_id=episode.id)
+
         self.session.refresh(event)
         log_event(
             logger,
@@ -178,6 +218,25 @@ class IngestionService:
         if not normalized:
             raise ValueError("At least one valid message is required")
         return normalized
+
+    @staticmethod
+    def normalize_timestamp(value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+    @staticmethod
+    def clamp_future_timestamp(
+        value: datetime,
+        *,
+        received_at: datetime,
+        max_future_skew_seconds: float,
+    ) -> tuple[datetime, bool]:
+        normalized_received_at = IngestionService.normalize_timestamp(received_at)
+        max_allowed = normalized_received_at + timedelta(seconds=max(max_future_skew_seconds, 0.0))
+        if value > max_allowed:
+            return normalized_received_at, True
+        return value, False
 
     @staticmethod
     def build_raw_text(messages: list[EventMessage]) -> str:
