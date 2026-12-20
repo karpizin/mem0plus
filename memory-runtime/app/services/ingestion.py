@@ -15,6 +15,7 @@ from app.repositories.memory_events import MemoryEventRepository
 from app.repositories.memory_spaces import MemorySpaceRepository
 from app.repositories.namespaces import NamespaceRepository
 from app.schemas.event import EventCreate, EventMessage, EventRead
+from app.services.complete_user_turn import compact_summary
 
 
 def _utcnow() -> datetime:
@@ -189,11 +190,7 @@ class IngestionService:
 
     @staticmethod
     def summarize_event(event_type: str, messages: list[EventMessage]) -> str:
-        first_content = messages[0].content
-        truncated = first_content[:120]
-        if len(first_content) > 120:
-            truncated += "..."
-        return f"{event_type.strip().lower()}: {truncated}"
+        return compact_summary(event_type, messages[0].content)
 
     @staticmethod
     def estimate_importance_hint(event_type: str, messages: list[EventMessage]) -> str:

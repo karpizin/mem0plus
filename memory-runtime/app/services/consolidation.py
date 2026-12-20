@@ -14,31 +14,21 @@ from app.repositories.jobs import JobRepository
 from app.repositories.memory_events import MemoryEventRepository
 from app.repositories.memory_units import MemoryUnitRepository
 from app.sensitivity import detect_sensitive_reason, sensitive_memory_policy
+from app.services.complete_user_turn import (
+    DISPLAY_CHARS,
+    compact_summary,
+    complete_turn_merge_key,
+    requires_complete_user_turn,
+    select_complete_user_turn,
+)
 from app.services.mem0_bridge import build_mem0_bridge
+from app.services.merge_identity import PROCEDURE_PREFIXES, matching_merge_candidate, normalize_merge_key
 from app.telemetry.metrics import increment_metric
 
 
 WS_RE = re.compile(r"\s+")
 NON_WORD_RE = re.compile(r"[^a-z0-9\s]+")
 TOKEN_RE = re.compile(r"[a-z0-9]+")
-DECISION_PREFIXES = (
-    "we decided to ",
-    "we chose to ",
-    "decision: ",
-    "decided to ",
-    "chose to ",
-    "use ",
-    "keep ",
-)
-PROCEDURE_PREFIXES = (
-    "always ",
-    "the agent should ",
-    "agent should ",
-    "you should ",
-    "should ",
-    "must ",
-    "first ",
-)
 NEGATION_TOKENS = {"not", "never", "no", "deprecated", "avoid", "stop"}
 FILLER_TOKENS = {
     "we",
@@ -163,9 +153,20 @@ class ConsolidationService:
     def consolidate_episode(self, episode: Episode, space_type: str) -> tuple[str, str]:
         event_type = self._extract_event_type(episode.summary)
         event = self.events.get_by_id(episode.start_event_id)
-        event_origin = event.event_origin if event is not None else "user_input"
+        if event is None:
+            return self._incomplete(episode, space_type, "missing_source_event")
+        event_origin = event.event_origin
+        complete_user_turn = requires_complete_user_turn(event, space_type)
+        summary = episode.summary
         content = self.build_memory_content(episode.summary)
-        merge_key = self.normalize_merge_key(content)
+        if complete_user_turn:
+            selected = select_complete_user_turn(episode, event)
+            if selected.content is None:
+                return self._incomplete(episode, space_type, selected.reason or "invalid_source_payload")
+            event_type = event.event_type
+            content = selected.content
+            summary = compact_summary(event_type, content)
+        merge_key = complete_turn_merge_key(content) if complete_user_turn else self.normalize_merge_key(content)
         log_event(
             logger,
             "consolidation.started",
@@ -183,11 +184,18 @@ class ConsolidationService:
         )
         existing = None
         if episode.space_id:
-            existing = self.memory_units.find_by_merge_key(
+            merge_keys = [merge_key]
+            if not complete_user_turn or len(content) <= DISPLAY_CHARS:
+                merge_keys.append(normalize_merge_key(content, legacy=True))
+            candidates = self.memory_units.list_active_by_merge_keys(
                 namespace_id=episode.namespace_id,
                 primary_space_id=episode.space_id,
-                merge_key=merge_key,
+                merge_keys=merge_keys,
             )
+            if complete_user_turn:
+                existing = next((candidate for candidate in candidates if candidate.content == content), None)
+            else:
+                existing = matching_merge_candidate(candidates, merge_key)
 
         contradictory = None
         if existing is None and episode.space_id:
@@ -292,6 +300,15 @@ class ConsolidationService:
             )
             return "ignored", episode.id
 
+        if (
+            complete_user_turn
+            and contradictory is not None
+            and (len(content) > DISPLAY_CHARS or len(contradictory.content) > DISPLAY_CHARS)
+        ):
+            # A six-token topic heuristic cannot establish which long fact
+            # should be replaced. Do not lose either tail through supersession.
+            return self._incomplete(episode, space_type, "ambiguous_long_turn_contradiction")
+
         self.audit.create(
             namespace_id=episode.namespace_id,
             agent_id=episode.agent_id,
@@ -321,7 +338,7 @@ class ConsolidationService:
                 kind=kind,
                 scope=scope,
                 content=content,
-                summary=episode.summary,
+                summary=summary,
                 merge_key=merge_key,
                 created_from_episode_id=episode.id,
                 importance_score=self._importance_score(episode.importance_hint),
@@ -345,7 +362,8 @@ class ConsolidationService:
                 job_type="memory_decay",
                 payload_json={"memory_unit_id": memory_unit.id, "space_type": space_type},
             )
-            self._sync_to_mem0(memory_unit, episode, space_type)
+            if not (complete_user_turn and is_sensitive):
+                self._sync_to_mem0(memory_unit, episode, space_type)
             increment_metric("consolidation_created_total")
             self.session.flush()
             log_event(
@@ -371,7 +389,7 @@ class ConsolidationService:
                 kind=kind,
                 scope=scope,
                 content=content,
-                summary=episode.summary,
+                summary=summary,
                 merge_key=merge_key,
                 created_from_episode_id=episode.id,
                 supersedes_memory_id=contradictory.id,
@@ -395,7 +413,8 @@ class ConsolidationService:
                 job_type="memory_decay",
                 payload_json={"memory_unit_id": memory_unit.id, "space_type": space_type},
             )
-            self._sync_to_mem0(memory_unit, episode, space_type)
+            if not (complete_user_turn and is_sensitive):
+                self._sync_to_mem0(memory_unit, episode, space_type)
             increment_metric("consolidation_created_total")
             self.session.flush()
             log_event(
@@ -412,8 +431,9 @@ class ConsolidationService:
             )
             return "superseded", memory_unit.id
 
-        existing.summary = episode.summary
+        existing.summary = summary
         existing.content = content
+        existing.merge_key = merge_key
         existing.kind = kind
         existing.scope = scope
         existing.is_sensitive = is_sensitive
@@ -433,7 +453,8 @@ class ConsolidationService:
             job_type="memory_decay",
             payload_json={"memory_unit_id": existing.id, "space_type": space_type},
         )
-        self._sync_to_mem0(existing, episode, space_type)
+        if not (complete_user_turn and is_sensitive):
+            self._sync_to_mem0(existing, episode, space_type)
         increment_metric("consolidation_merged_total")
         self.session.flush()
         log_event(
@@ -448,6 +469,23 @@ class ConsolidationService:
             merge_key=merge_key,
         )
         return "merged", existing.id
+
+    def _incomplete(self, episode: Episode, space_type: str, reason: str) -> tuple[str, str]:
+        self.audit.create(
+            namespace_id=episode.namespace_id,
+            agent_id=episode.agent_id,
+            entity_type="episode",
+            entity_id=episode.id,
+            action="memory_candidate_incomplete",
+            details_json={"space_type": space_type, "reason": reason, "source_event_id": episode.start_event_id},
+        )
+        self.session.flush()
+        log_event(
+            logger, "consolidation.incomplete", episode_id=episode.id,
+            namespace_id=episode.namespace_id, agent_id=episode.agent_id,
+            space_type=space_type, reason=reason,
+        )
+        return "incomplete", episode.id
 
     @staticmethod
     def infer_memory_attributes(*, space_type: str, event_type: str, content: str) -> tuple[str, str]:
@@ -772,19 +810,7 @@ class ConsolidationService:
 
     @staticmethod
     def normalize_merge_key(content: str) -> str:
-        normalized = ConsolidationService._normalize_text(content)
-        prefixes = DECISION_PREFIXES + PROCEDURE_PREFIXES
-        while True:
-            updated = normalized
-            for prefix in prefixes:
-                if updated.startswith(prefix):
-                    updated = updated[len(prefix) :]
-                    break
-            if updated == normalized:
-                break
-            normalized = updated
-        normalized = WS_RE.sub(" ", normalized).strip()
-        return normalized
+        return normalize_merge_key(content)
 
     @staticmethod
     def _extract_event_type(summary: str) -> str:
