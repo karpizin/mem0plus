@@ -53,20 +53,24 @@ class MemoryUnitRepository:
         self.session.flush()
         return memory
 
-    def find_by_merge_key(
+    def list_active_by_merge_keys(
         self,
         *,
         namespace_id: str,
         primary_space_id: str,
-        merge_key: str,
-    ) -> MemoryUnit | None:
-        stmt = select(MemoryUnit).where(
-            MemoryUnit.namespace_id == namespace_id,
-            MemoryUnit.primary_space_id == primary_space_id,
-            MemoryUnit.merge_key == merge_key,
-            MemoryUnit.status == "active",
+        merge_keys: list[str],
+    ) -> list[MemoryUnit]:
+        stmt = (
+            select(MemoryUnit)
+            .where(
+                MemoryUnit.namespace_id == namespace_id,
+                MemoryUnit.primary_space_id == primary_space_id,
+                MemoryUnit.merge_key.in_(merge_keys),
+                MemoryUnit.status == "active",
+            )
+            .order_by(MemoryUnit.updated_at.desc(), MemoryUnit.id)
         )
-        return self.session.execute(stmt).scalar_one_or_none()
+        return list(self.session.execute(stmt).scalars().all())
 
     def list_active_in_space(
         self,

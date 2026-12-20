@@ -15,30 +15,13 @@ from app.repositories.memory_events import MemoryEventRepository
 from app.repositories.memory_units import MemoryUnitRepository
 from app.sensitivity import detect_sensitive_reason, sensitive_memory_policy
 from app.services.mem0_bridge import build_mem0_bridge
+from app.services.merge_identity import PROCEDURE_PREFIXES, matching_merge_candidate, normalize_merge_key
 from app.telemetry.metrics import increment_metric
 
 
 WS_RE = re.compile(r"\s+")
 NON_WORD_RE = re.compile(r"[^a-z0-9\s]+")
 TOKEN_RE = re.compile(r"[a-z0-9]+")
-DECISION_PREFIXES = (
-    "we decided to ",
-    "we chose to ",
-    "decision: ",
-    "decided to ",
-    "chose to ",
-    "use ",
-    "keep ",
-)
-PROCEDURE_PREFIXES = (
-    "always ",
-    "the agent should ",
-    "agent should ",
-    "you should ",
-    "should ",
-    "must ",
-    "first ",
-)
 NEGATION_TOKENS = {"not", "never", "no", "deprecated", "avoid", "stop"}
 FILLER_TOKENS = {
     "we",
@@ -183,11 +166,12 @@ class ConsolidationService:
         )
         existing = None
         if episode.space_id:
-            existing = self.memory_units.find_by_merge_key(
+            candidates = self.memory_units.list_active_by_merge_keys(
                 namespace_id=episode.namespace_id,
                 primary_space_id=episode.space_id,
-                merge_key=merge_key,
+                merge_keys=[merge_key, normalize_merge_key(content, legacy=True)],
             )
+            existing = matching_merge_candidate(candidates, merge_key)
 
         contradictory = None
         if existing is None and episode.space_id:
@@ -414,6 +398,7 @@ class ConsolidationService:
 
         existing.summary = episode.summary
         existing.content = content
+        existing.merge_key = merge_key
         existing.kind = kind
         existing.scope = scope
         existing.is_sensitive = is_sensitive
@@ -772,19 +757,7 @@ class ConsolidationService:
 
     @staticmethod
     def normalize_merge_key(content: str) -> str:
-        normalized = ConsolidationService._normalize_text(content)
-        prefixes = DECISION_PREFIXES + PROCEDURE_PREFIXES
-        while True:
-            updated = normalized
-            for prefix in prefixes:
-                if updated.startswith(prefix):
-                    updated = updated[len(prefix) :]
-                    break
-            if updated == normalized:
-                break
-            normalized = updated
-        normalized = WS_RE.sub(" ", normalized).strip()
-        return normalized
+        return normalize_merge_key(content)
 
     @staticmethod
     def _extract_event_type(summary: str) -> str:

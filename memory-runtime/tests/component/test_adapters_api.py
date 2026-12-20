@@ -3,6 +3,7 @@ import tempfile
 import unittest
 
 from fastapi.testclient import TestClient
+from sqlalchemy import text
 
 from app.config import get_settings
 from app.database import Base, get_engine, reset_database_caches
@@ -822,3 +823,101 @@ class AdaptersApiContractRegressionTests(AdaptersApiTests):
         )
         self.assertEqual(deleted.status_code, 204)
         self.assertEqual(WorkerRunner.run_pending_jobs(), 0)
+
+    def test_bunkerai_consolidation_preserves_distinct_cyrillic_facts_and_owner_boundary(self) -> None:
+        first = "Мой любимый цвет бирюзовый."
+        second = "Мой любимый напиток чай."
+
+        def bootstrap(user):
+            response = self.client.post(
+                "/v1/adapters/bunkerai/bootstrap",
+                json={
+                    "namespace_name": f"bunker:user:{user}",
+                    "agent_name": "bunker-core",
+                    "external_ref": f"bunker:user:{user}",
+                },
+            )
+            self.assertEqual(response.status_code, 200)
+            return {key: response.json()[key] for key in ("namespace_id", "agent_id")}
+
+        owner = bootstrap("owner")
+        peer = bootstrap("peer")
+        self.assertNotEqual(owner["namespace_id"], peer["namespace_id"])
+
+        def ingest(context, user, message_id, content):
+            payload = {
+                **context,
+                "session_id": "general",
+                "event_type": "conversation_turn",
+                "event_origin": "user_input",
+                "timestamp": "2026-12-19T10:54:20Z",
+                "space_hint": "agent-core",
+                "messages": [{"role": "user", "content": content}, {"role": "assistant", "content": "Принято."}],
+                "metadata": {
+                    "source_message_id": message_id,
+                    "source_timestamp": "2026-12-19T10:54:20Z",
+                    "memory_scope": "shared_user",
+                    "channel_id": "general",
+                },
+                "dedupe_key": f"{user}:{message_id}",
+            }
+            response = self.client.post("/v1/adapters/bunkerai/events", json=payload)
+            self.assertEqual(response.status_code, 201)
+            return response.json()["event"]["id"]
+
+        def listed(context):
+            response = self.client.get("/v1/adapters/bunkerai/memories", params=context)
+            self.assertEqual(response.status_code, 200)
+            return {item["memory"]: item for item in response.json()["results"]}
+
+        first_event = ingest(owner, "owner", "msg-color", first)
+        self.assertEqual(ingest(owner, "owner", "msg-color", first), first_event)
+        self.assertGreaterEqual(WorkerRunner.run_pending_jobs(), 1)
+        original = listed(owner)[first]
+        self.assertEqual(original["metadata"]["source_message_id"], "msg-color")
+        self.assertEqual(original["resource_kind"], "memory_unit")
+
+        # Simulate the persisted key from the pinned pre-fix runtime, without
+        # modifying the stored content or owner identifiers.
+        with get_engine().begin() as connection:
+            connection.execute(text("UPDATE memory_units SET merge_key = '' WHERE id = :id"), {"id": original["id"]})
+
+        ingest(owner, "owner", "msg-drink", second)
+        ingest(peer, "peer", "msg-color", first)
+        self.assertGreaterEqual(WorkerRunner.run_pending_jobs(), 2)
+        memories = listed(owner)
+        self.assertEqual(set(memories), {first, second})
+        self.assertEqual(memories[first]["id"], original["id"])
+        self.assertNotEqual(memories[first]["id"], memories[second]["id"])
+        self.assertEqual(memories[second]["metadata"]["source_message_id"], "msg-drink")
+        self.assertEqual(set(listed(peer)), {first})
+        self.assertNotEqual(listed(peer)[first]["id"], original["id"])
+
+        # A later equivalent owner turn may merge with the legacy record,
+        # but must not overwrite the distinct new fact or the peer's record.
+        ingest(owner, "owner", "msg-color-repeat", first)
+        self.assertGreaterEqual(WorkerRunner.run_pending_jobs(), 1)
+        self.assertEqual(
+            {key: item["id"] for key, item in listed(owner).items()},
+            {key: item["id"] for key, item in memories.items()},
+        )
+        with get_engine().connect() as connection:
+            self.assertEqual(
+                connection.execute(
+                    text("SELECT merge_key FROM memory_units WHERE id = :id"), {"id": original["id"]}
+                ).scalar_one(),
+                "sha256:cb73074b894fc3aae171c4e5141894df7a7c16d57640386fc534b202e5c82b0b",
+            )
+
+        response = self.client.post("/v1/adapters/bunkerai/search", json={**owner, "query": second, "limit": 8})
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(second, [item["memory"] for item in response.json()["results"]])
+        response = self.client.post("/v1/adapters/bunkerai/search", json={**peer, "query": second, "limit": 8})
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(second, [item["memory"] for item in response.json()["results"]])
+        victim = f"/v1/adapters/bunkerai/memories/{memories[second]['id']}"
+        self.assertEqual(self.client.get(victim, params=owner).status_code, 200)
+        self.assertEqual(self.client.get(victim, params=peer).status_code, 404)
+        self.assertEqual(self.client.patch(victim, params=peer, json={"content": "peer overwrite"}).status_code, 404)
+        self.assertEqual(self.client.delete(victim, params=peer).status_code, 404)
+        self.assertEqual(set(listed(owner)), {first, second})
