@@ -4,7 +4,6 @@ from types import SimpleNamespace
 from app.services.complete_user_turn import (
     DISPLAY_CHARS,
     MAX_EVENT_BYTES,
-    MAX_USER_BYTES,
     compact_summary,
     complete_turn_merge_key,
     requires_complete_user_turn,
@@ -97,14 +96,40 @@ class CompleteUserTurnTests(unittest.TestCase):
         event.payload_json["metadata"]["memory_scope"] = "channel_local"
         self.assertEqual(select_complete_user_turn(episode, event).reason, "source_scope_mismatch")
 
+    def test_complete_user_content_beyond_provisional_4000_byte_cap(self):
+        for content in ("x" * 4000, "x" * 4001, "я" * 2000, "я" * 2000 + "x", "я💡" * 5000):
+            with self.subTest(byte_count=len(content.encode("utf-8"))):
+                episode, event = turn([{"role": "user", "content": content}])
+                selected = select_complete_user_turn(episode, event)
+                self.assertEqual(selected.content, content)
+                self.assertIsNone(selected.reason)
+                self.assertLessEqual(len(complete_turn_merge_key(content)), 255)
+
     def test_byte_budget_is_complete_or_incomplete_never_truncated(self):
-        content = "я" * (MAX_USER_BYTES // 2)
+        # The retained limit is the entire normalized raw event, including
+        # role labels and separators, not a second limit on the user message.
+        content = "я" * ((MAX_EVENT_BYTES - len("user: ")) // 2)
         episode, event = turn([{"role": "user", "content": content}])
+        self.assertEqual(len(episode.raw_text.encode("utf-8")), MAX_EVENT_BYTES)
         self.assertEqual(select_complete_user_turn(episode, event).content, content)
         episode, event = turn([{"role": "user", "content": content + "x"}])
-        self.assertEqual(select_complete_user_turn(episode, event).reason, "user_content_over_budget")
+        selected = select_complete_user_turn(episode, event)
+        self.assertIsNone(selected.content)
+        self.assertEqual(selected.reason, "source_event_over_budget")
+
+        user = "я💡" * 1000
+        tool = "x" * (MAX_EVENT_BYTES - len(f"user: {user}\ntool: ".encode("utf-8")))
+        episode, event = turn([{"role": "user", "content": user}, {"role": "tool", "content": tool}])
+        self.assertEqual(len(episode.raw_text.encode("utf-8")), MAX_EVENT_BYTES)
+        self.assertEqual(select_complete_user_turn(episode, event).content, user)
+        episode, event = turn([{"role": "user", "content": user}, {"role": "tool", "content": tool + "x"}])
+        selected = select_complete_user_turn(episode, event)
+        self.assertIsNone(selected.content)
+        self.assertEqual(selected.reason, "source_event_over_budget")
         episode, event = turn([{"role": "user", "content": FIRST}, {"role": "tool", "content": "x" * MAX_EVENT_BYTES}])
-        self.assertEqual(select_complete_user_turn(episode, event).reason, "source_event_over_budget")
+        selected = select_complete_user_turn(episode, event)
+        self.assertIsNone(selected.content)
+        self.assertEqual(selected.reason, "source_event_over_budget")
 
     def test_only_durable_bunkerai_user_input_turns_use_the_new_contract(self):
         _, event = turn([{"role": "user", "content": FIRST}])

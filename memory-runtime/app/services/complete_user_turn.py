@@ -7,9 +7,8 @@ from app.services.merge_identity import normalize_merge_key
 
 
 DISPLAY_CHARS = 120
-# No more than the explicit file backend's 4,000-character allowance, and
-# never a larger raw event than the compatibility provider's request limit.
-MAX_USER_BYTES = 4_000
+# Bound the whole normalized raw event by the compatibility provider's
+# request envelope. The runtime's TEXT content is not the file backend.
 MAX_EVENT_BYTES = 1_048_576
 DURABLE_SPACES = {"agent-core", "project-space", "shared-space"}
 
@@ -84,17 +83,15 @@ def select_complete_user_turn(episode, event) -> CompleteUserTurn:
             return CompleteUserTurn(reason="source_event_over_budget")
         raw_parts.append(f"{role}: {content}")
         if role == "user":
-            user_messages.append((content, content_bytes))
+            user_messages.append(content)
 
     # One bridge source_message_id cannot establish provenance for several
     # user messages. Never substitute assistant/tool text or a partial prefix.
     if len(user_messages) != 1:
         return CompleteUserTurn(reason="ambiguous_user_messages" if user_messages else "missing_user_message")
-    content, content_bytes = user_messages[0]
+    content = user_messages[0]
     if content == "(empty user message)":
         return CompleteUserTurn(reason="missing_user_message")
-    if content_bytes > MAX_USER_BYTES:
-        return CompleteUserTurn(reason="user_content_over_budget")
     if (
         episode.raw_text != "\n".join(raw_parts)
         or episode.summary != compact_summary(event.event_type, messages[0]["content"])
