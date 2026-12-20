@@ -40,12 +40,13 @@ class WorkerRunner:
                     payload=job.payload_json,
                 )
                 try:
+                    consolidation_outcome = None
                     if job.job_type == "memory_consolidation":
                         episode = session.get(Episode, job.payload_json["episode_id"])
                         if episode is None:
                             raise LookupError("Episode not found for consolidation job")
                         space_type = job.payload_json["space_type"]
-                        consolidation.consolidate_episode(episode, space_type)
+                        consolidation_outcome, _ = consolidation.consolidate_episode(episode, space_type)
                     elif job.job_type in {"memory_decay", "memory_eviction"}:
                         memory_unit = memory_units.get_by_id(job.payload_json["memory_unit_id"])
                         if memory_unit is None:
@@ -64,6 +65,7 @@ class WorkerRunner:
                         job_id=job.id,
                         job_type=job.job_type,
                         processed=processed,
+                        consolidation_outcome=consolidation_outcome,
                     )
                 except Exception as exc:  # noqa: BLE001
                     jobs.mark_failed(job, str(exc))
