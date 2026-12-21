@@ -127,6 +127,8 @@ class MCPApiTests(unittest.TestCase):
         self.assertEqual(payload["result"]["protocolVersion"], "2025-03-26")
         self.assertIn("serverInfo", payload["result"])
         self.assertIn("capabilities", payload["result"])
+        self.assertEqual(payload["result"]["serverInfo"]["version"], "0.1.1")
+        self.assertEqual(self.client.get("/openapi.json").json()["info"]["version"], "0.1.1")
 
     def test_tools_list_and_recall_flow_return_structured_content(self) -> None:
         self._post_mcp(_initialize_payload())

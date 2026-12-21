@@ -184,7 +184,7 @@ class MCPService:
             "protocolVersion": MCP_PROTOCOL_VERSION,
             "serverInfo": {
                 "name": "mem0plus-mcp",
-                "version": "0.1.0",
+                "version": "0.1.1",
                 "client": client_name,
                 "user": user_id,
             },

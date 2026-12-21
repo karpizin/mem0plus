@@ -137,7 +137,7 @@ def run_mcp_smoke(
         {
             "protocolVersion": "2025-03-26",
             "capabilities": {},
-            "clientInfo": {"name": f"{client_name}-mcp-smoke", "version": "0.1.0"},
+            "clientInfo": {"name": f"{client_name}-mcp-smoke", "version": "0.1.1"},
         },
         request_id=1,
     )
