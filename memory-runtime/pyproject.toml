@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mem0plus"
-version = "0.1.0"
+version = "0.1.1"
 description = "Self-hosted memory runtime for agent systems"
 readme = "README.md"
 requires-python = ">=3.10,<4.0"

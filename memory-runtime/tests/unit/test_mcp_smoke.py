@@ -117,13 +117,16 @@ class _FakeClient:
 def test_run_mcp_smoke_covers_initialize_write_recall_feedback(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr("app.pilot_artifacts.ARTIFACT_ROOT", tmp_path / "artifacts")
     drainer_calls: list[str] = []
+    client = _FakeClient()
 
     report = run_mcp_smoke(
-        _FakeClient(),
+        client,
         artifact_run_name="pytest-mcp-smoke",
         job_drainer=lambda: drainer_calls.append("drain") or 0,
     )
 
+    initialize = next(payload for _, payload in client.post_calls if payload and payload.get("method") == "initialize")
+    assert initialize["params"]["clientInfo"]["version"] == "0.1.1"
     assert report["initialize_ok"] is True
     assert report["tools_ok"] == {
         "memory.ingest_event": True,
