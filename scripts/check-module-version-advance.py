@@ -62,7 +62,9 @@ def version(ref, path):
 
 
 def product_path(path, version_path, scope):
-    if path == version_path or path in POLICY_FILES:
+    # A standalone VERSION contains only the version. A project descriptor
+    # can also contain production dependencies and build settings.
+    if (path == version_path and not path.endswith(".toml")) or path in POLICY_FILES:
         return False
     if scope:
         if not path.startswith(scope + "/"):
@@ -120,6 +122,8 @@ def main():
     args = parser.parse_args()
     try:
         head = commit(args.head)
+        if args.staged and head != commit("HEAD"):
+            raise VersionError("staged mode must compare the index to actual HEAD")
         impact = args.impact or "patch"
         if args.github_event:
             base, declared = event_baseline(head)
