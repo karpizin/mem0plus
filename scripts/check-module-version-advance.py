@@ -9,10 +9,11 @@ import subprocess
 import sys
 from pathlib import Path, PurePosixPath
 
-
-SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
-                    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
-                    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z")
+SEMVER = re.compile(
+    r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z"
+)
 IMPACTS = {"patch": 3, "minor": 2, "major": 1}
 POLICY_FILES = {
     "scripts/check-module-version-advance.py",
@@ -29,11 +30,12 @@ class VersionError(Exception):
 
 
 def git(*args):
-    result = subprocess.run(["git", *args], stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, check=False)
+    result = subprocess.run(["git", *args], capture_output=True, check=False)
     if result.returncode:
-        raise VersionError(result.stderr.decode(errors="replace").strip()
-                           or "Git cannot verify the selected baseline")
+        raise VersionError(
+            result.stderr.decode(errors="replace").strip()
+            or "Git cannot verify the selected baseline"
+        )
     return result.stdout
 
 
@@ -56,7 +58,11 @@ def version(ref, path):
         declarations = re.findall(r"(?m)^version[ \t]*:[^\r\n]*$", raw)
         if len(declarations) != 1:
             raise VersionError(f"{path} must have one top-level version")
-        match = re.fullmatch(r"version[ \t]*:[ \t]*(?:\"([^\"]+)\"|'([^']+)'|([^\s#]+))[ \t]*(?:#.*)?", declarations[0])
+        match = re.fullmatch(
+            r"version[ \t]*:[ \t]*(?:\"([^\"]+)\"|'([^']+)'|([^\s#]+))"
+            r"[ \t]*(?:#.*)?",
+            declarations[0],
+        )
         if not match:
             raise VersionError(f"{path} has an invalid top-level version")
         raw = next(value for value in match.groups() if value is not None)
@@ -77,17 +83,31 @@ def product_path(path, version_path, scope):
     if scope:
         if not path.startswith(scope + "/"):
             return False
-        path = path[len(scope) + 1:]
+        path = path[len(scope) + 1 :]
     parsed = PurePosixPath(path)
-    if len(parsed.parts) == 1 and parsed.stem in ROOT_DOCS and parsed.suffix in ("", ".md", ".rst", ".txt"):
+    if (
+        len(parsed.parts) == 1
+        and parsed.stem in ROOT_DOCS
+        and parsed.suffix in ("", ".md", ".rst", ".txt")
+    ):
         return False
     # Executable prompts, schemas, configs and unknown paths are product files.
-    contract_parts = ("api", "apis", "contract", "contracts", "interface", "interfaces", "schema", "schemas")
-    if (parsed.parts[0] == "docs" and parsed.suffix in (".md", ".rst", ".adoc")
-            and not any(part.lower() in contract_parts for part in parsed.parts[1:-1])
-            and parsed.stem.lower() not in contract_parts):
-        return False
-    return True
+    contract_parts = (
+        "api",
+        "apis",
+        "contract",
+        "contracts",
+        "interface",
+        "interfaces",
+        "schema",
+        "schemas",
+    )
+    return not (
+        parsed.parts[0] == "docs"
+        and parsed.suffix in (".md", ".rst", ".adoc")
+        and not any(part.lower() in contract_parts for part in parsed.parts[1:-1])
+        and parsed.stem.lower() not in contract_parts
+    )
 
 
 def precedence(display):
@@ -95,7 +115,11 @@ def precedence(display):
     fields = tuple(map(int, core.split(".")))
     # SemVer: a release outranks its prereleases; numeric parts sort before
     # text parts and are compared numerically.
-    parts = tuple((0, int(part)) if part.isdigit() else (1, part) for part in pre.split(".")) if sep else ()
+    parts = (
+        tuple((0, int(part)) if part.isdigit() else (1, part) for part in pre.split("."))
+        if sep
+        else ()
+    )
     return fields, not bool(sep), parts
 
 
@@ -108,7 +132,9 @@ def event_baseline(head):
     if name == "pull_request":
         pr = event["pull_request"]
         git("merge-base", "--is-ancestor", commit(pr["head"]["sha"]), head)
-        matches = re.findall(r"(?im)^Version-Impact:[ \t]*(patch|minor|major)[ \t]*$", pr.get("body") or "")
+        matches = re.findall(
+            r"(?im)^Version-Impact:[ \t]*(patch|minor|major)[ \t]*$", pr.get("body") or ""
+        )
         if len(matches) > 1:
             raise VersionError("declare exactly one Version-Impact in the PR body")
         return pr["base"]["sha"], matches[0].lower() if matches else None
@@ -150,17 +176,28 @@ def main():
         else:
             diff_args.extend([base, head])
         paths = git(*diff_args).decode("utf-8", errors="surrogateescape").split("\0")
-        changed = [path for path in paths if path and product_path(path, args.version_path, args.scope.strip("/"))]
+        changed = [
+            path
+            for path in paths
+            if path and product_path(path, args.version_path, args.scope.strip("/"))
+        ]
         if precedence(new_display) < precedence(old_display):
             raise VersionError(f"version regressed: {old_display} -> {new_display}")
         if changed:
             if impact is None:
-                raise VersionError("product changes require a PR body line: Version-Impact: patch|minor|major")
+                raise VersionError(
+                    "product changes require a PR body line: Version-Impact: patch|minor|major"
+                )
             size = IMPACTS[impact]
             if new[:size] <= old[:size]:
                 sample = ", ".join(changed[:5])
-                raise VersionError(f"{impact} advance required ({old_display} -> {new_display}); changed: {sample}")
-        print(f"module version advance: {old_display} -> {new_display}; {len(changed)} product paths; PASS")
+                raise VersionError(
+                    f"{impact} advance required ({old_display} -> {new_display}); changed: {sample}"
+                )
+        print(
+            f"module version advance: {old_display} -> {new_display}; "
+            f"{len(changed)} product paths; PASS"
+        )
         return 0
     except (VersionError, KeyError, OSError, UnicodeError, ValueError) as err:
         print(f"module version advance: {err}", file=sys.stderr)

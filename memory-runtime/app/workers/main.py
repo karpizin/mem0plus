@@ -73,9 +73,10 @@ def run_forever(*, poll_seconds: float | None = None, max_cycles: int | None = N
     settings = get_settings()
     configure_logging(level="DEBUG" if settings.debug else "INFO")
     interval = poll_seconds if poll_seconds is not None else settings.worker_poll_seconds
-    if settings.auto_create_tables:
-        if not initialize_database_with_retry(poll_seconds=interval, stop_event=stop_event):
-            return 0
+    if settings.auto_create_tables and not initialize_database_with_retry(
+        poll_seconds=interval, stop_event=stop_event
+    ):
+        return 0
 
     total_processed = 0
     cycles = 0
