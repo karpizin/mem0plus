@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 
 from sqlalchemy.orm import Session
 
@@ -19,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 class WorkerRunner:
     @classmethod
-    def run_pending_jobs(cls) -> int:
+    def run_pending_jobs(cls, should_stop: Callable[[], bool] | None = None) -> int:
         session_factory = get_session_factory()
         processed = 0
         session: Session = session_factory()
@@ -30,6 +31,8 @@ class WorkerRunner:
             memory_units = MemoryUnitRepository(session)
 
             for job in jobs.list_pending():
+                if should_stop is not None and should_stop():
+                    break
                 token = current_request_id.set((job.payload_json or {}).get("request_id"))
                 jobs.mark_running(job)
                 log_event(

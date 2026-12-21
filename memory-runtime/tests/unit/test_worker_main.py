@@ -1,11 +1,79 @@
+import threading
 import unittest
 from pathlib import Path
-from unittest.mock import ANY, patch
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import ANY, Mock, patch
 
 from app.workers import main as worker_main
+from app.workers import runner as worker_runner
 
 
 class WorkerMainTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.heartbeat_path = Path(temporary.name) / "heartbeat"
+        heartbeat = patch.object(worker_main, "HEARTBEAT_PATH", self.heartbeat_path)
+        heartbeat.start()
+        self.addCleanup(heartbeat.stop)
+
+    @patch("app.workers.main.init_database")
+    @patch("app.workers.main.touch_heartbeat")
+    @patch("app.workers.main.WorkerRunner.run_pending_jobs")
+    def test_stop_event_drains_current_cycle(self, run_pending_jobs, touch_heartbeat, init_database) -> None:
+        stop = threading.Event()
+
+        def finish_current(*, should_stop):
+            self.assertFalse(should_stop())
+            stop.set()
+            return 1
+
+        run_pending_jobs.side_effect = finish_current
+        self.assertEqual(worker_main.run_forever(poll_seconds=60, stop_event=stop), 1)
+        run_pending_jobs.assert_called_once()
+        touch_heartbeat.assert_called_once()
+
+    @patch("app.workers.main.init_database")
+    def test_already_stopped_worker_does_not_initialize_database(self, init_database) -> None:
+        stop = threading.Event()
+        stop.set()
+        self.assertEqual(worker_main.run_forever(stop_event=stop), 0)
+        init_database.assert_not_called()
+
+    def test_runner_commits_current_job_and_does_not_claim_next(self) -> None:
+        stop = threading.Event()
+        session = Mock()
+        jobs = Mock()
+        consolidation = Mock()
+        first = SimpleNamespace(id="first", job_type="memory_consolidation", payload_json={
+            "episode_id": "episode", "space_type": "private_user",
+        })
+        second = SimpleNamespace(id="second", job_type="memory_consolidation", payload_json={
+            "episode_id": "other", "space_type": "private_user",
+        })
+        jobs.list_pending.return_value = [first, second]
+
+        def complete_current(*_):
+            stop.set()
+            return "created", None
+
+        consolidation.consolidate_episode.side_effect = complete_current
+        with (
+            patch.object(worker_runner, "get_session_factory", return_value=lambda: session),
+            patch.object(worker_runner, "JobRepository", return_value=jobs),
+            patch.object(worker_runner, "ConsolidationService", return_value=consolidation),
+            patch.object(worker_runner, "LifecycleService"),
+            patch.object(worker_runner, "MemoryUnitRepository"),
+            patch.object(worker_runner, "increment_metric"),
+        ):
+            self.assertEqual(worker_runner.WorkerRunner.run_pending_jobs(should_stop=stop.is_set), 1)
+        jobs.mark_running.assert_called_once_with(first)
+        jobs.mark_completed.assert_called_once_with(first)
+        jobs.mark_failed.assert_not_called()
+        session.commit.assert_called_once()
+        session.close.assert_called_once()
+
     @patch("app.workers.main.init_database")
     @patch("app.workers.main.WorkerRunner.run_pending_jobs", return_value=3)
     def test_run_once_initializes_database_and_processes_jobs(self, run_pending_jobs, init_database) -> None:
@@ -59,12 +127,6 @@ class WorkerMainTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         run_once.assert_called_once()
 
-    @patch("app.workers.main.HEARTBEAT_PATH", new=Path("/tmp/memory_runtime_worker_heartbeat_test"))
     def test_touch_heartbeat_writes_file(self) -> None:
-        try:
-            worker_main.HEARTBEAT_PATH.unlink(missing_ok=True)
-            worker_main.touch_heartbeat()
-
-            self.assertTrue(worker_main.HEARTBEAT_PATH.exists())
-        finally:
-            worker_main.HEARTBEAT_PATH.unlink(missing_ok=True)
+        worker_main.touch_heartbeat()
+        self.assertTrue(self.heartbeat_path.exists())
