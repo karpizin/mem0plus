@@ -52,6 +52,14 @@ def version(ref, path):
             raw = tomllib.loads(raw)["project"]["version"]
         except (KeyError, TypeError, ValueError) as err:
             raise VersionError(f"{path} lacks a valid project.version") from err
+    elif path.endswith((".yaml", ".yml")):
+        declarations = re.findall(r"(?m)^version[ \t]*:[^\r\n]*$", raw)
+        if len(declarations) != 1:
+            raise VersionError(f"{path} must have one top-level version")
+        match = re.fullmatch(r"version[ \t]*:[ \t]*(?:\"([^\"]+)\"|'([^']+)'|([^\s#]+))[ \t]*(?:#.*)?", declarations[0])
+        if not match:
+            raise VersionError(f"{path} has an invalid top-level version")
+        raw = next(value for value in match.groups() if value is not None)
     if not isinstance(raw, str):
         raise VersionError(f"{path} version must be text")
     raw = raw.strip()
@@ -64,7 +72,7 @@ def version(ref, path):
 def product_path(path, version_path, scope):
     # A standalone VERSION contains only the version. A project descriptor
     # can also contain production dependencies and build settings.
-    if (path == version_path and not path.endswith(".toml")) or path in POLICY_FILES:
+    if (path == version_path and PurePosixPath(path).name == "VERSION") or path in POLICY_FILES:
         return False
     if scope:
         if not path.startswith(scope + "/"):
